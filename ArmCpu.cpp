@@ -213,6 +213,29 @@ static void spiIpiConfigure (uintptr_t dist, uint32_t core, uint64_t aff)
   __asm__ volatile ("dsb sy" ::: "memory");
 }
 
+static bool waitClear (uintptr_t base, unsigned offset, uint32_t mask);
+
+// The startup threads share GICD IGROUPR/ICFGR words. Program every selected
+// SPI-IPI route on the boot CPU before releasing secondary CPUs.
+static void configureBootSpiIpis (uintptr_t dist)
+{
+  const ml_topology_info_t *topology = ml_get_topology_info ();
+  uint32_t mask = 0;
+  for (unsigned i = 0; i < topology->num_cpus; ++i) {
+    const int core = ml_get_cpu_number (topology->cpus[i].phys_id);
+    if (core >= 0 && core < ARMCPU_SMP_SLOTS) { mask |= 1U << ((kIpiSpiBase + static_cast<unsigned> (core)) % 32); }
+  }
+  const unsigned word = (kIpiSpiBase / 32) * 4;
+  write32 (dist, 0x180 + word, mask);
+  if (!waitClear (dist, 0, 1U << 31)) { panic ("ArmCpu: cannot mask SPI IPIs for setup"); }
+  write32 (dist, 0x280 + word, mask);
+  for (unsigned i = 0; i < topology->num_cpus; ++i) {
+    const uint32_t aff = topology->cpus[i].phys_id;
+    const int core = ml_get_cpu_number (aff);
+    if (core >= 0 && core < ARMCPU_SMP_SLOTS) { spiIpiConfigure (dist, static_cast<unsigned> (core), aff); }
+  }
+}
+
 static void spiIpiSend (uintptr_t dist, uint32_t core)
 {
   const uint32_t id = kIpiSpiBase + core;
@@ -494,7 +517,7 @@ bool ArmCpu::wakeRedistributor (bool local)
   write32 (sgi, 0xd00, 0);
   write32 (sgi, 0x280, 0xffffffff);
   for (unsigned offset = 0x400; offset < 0x420; offset += 4) {
-    write32 (sgi, offset, 0x80808080);
+    write32 (sgi, offset, offset == 0x418 ? 0x60808080U : 0x80808080U);
   }
   if (!local) { write32 (sgi, 0x100, kSgiPpiEnable); }
   __asm__ volatile ("dsb sy" ::: "memory");
@@ -754,7 +777,6 @@ void ArmCpu::initCPU (bool boot)
     if (!gRemoteGic && !wakeRedistributor (true)) { armcpu_smp_fail[logicalId] = 2; parkCore (); }
     armcpu_smp_step[logicalId] = 6;
     enableGic ();
-    if (gSpiIpi) { spiIpiConfigure (gDist, logicalId, affinity); }
     // The shared IOCPUInterruptController blocks registrations until every core is enabled, so the secondary cores
     // install their handler directly. ml_install_interrupt_handler() records it in the calling core's cpu_data.
     ml_install_interrupt_handler (this, static_cast<int> (logicalId), this, reinterpret_cast<IOInterruptHandler> (&ArmCpu::dispatch), nullptr);
@@ -773,7 +795,7 @@ void ArmCpu::initCPU (bool boot)
     // configuration; sleepBootWait put its enables back before returning.
     if (!skipGic) {
       enableGic ();
-      if (gSpiIpi) { spiIpiConfigure (gDist, logicalId, affinity); }
+      if (gSpiIpi) { configureBootSpiIpis (gDist); }
       enableCPUTimeBase (true);
     }
     setCPUState (kIOCPUStateRunning);
@@ -790,7 +812,7 @@ void ArmCpu::initCPU (bool boot)
     return;
   }
   enableGic ();
-  if (gSpiIpi) { spiIpiConfigure (gDist, logicalId, affinity); }
+  if (gSpiIpi) { configureBootSpiIpis (gDist); }
   enableCPUTimeBase (true);
   setCPUState (kIOCPUStateRunning);
   bootInitialized = true;
@@ -894,7 +916,7 @@ void ArmCpu::signalCPU (IOCPU *target)
   uint64_t aff = peer->signalTarget ();
   uint64_t sgi = ((aff & 0xff00000000ULL) << 16) | ((aff & 0xff0000) << 16) |
                  ((aff & 0xff00) << 8) | (1ULL << (aff & 0xff));
-  armcpu_ipi_sent = armcpu_ipi_sent + 1;
+  __atomic_fetch_add (&armcpu_ipi_sent, 1, __ATOMIC_RELAXED);
   // The kernel's cpu_signal path calls this on the sending core with interrupts masked, so that core's statistics need no lock and
   // nothing runs between the two counter reads. The start-up IPI a core sends itself from initCPU is counted but neither stamped
   // nor timed: the core takes it only when it first unmasks interrupts, which is not a cross-core delay, and on the boot core
