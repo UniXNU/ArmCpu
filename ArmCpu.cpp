@@ -3,6 +3,7 @@
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOLib.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSSymbol.h>
 #include <libkern/libkern.h>
@@ -122,7 +123,7 @@ static volatile uint32_t gPsciIdleReady = 0;
 static volatile uint32_t gPsciStandbyProbed = 0;
 static volatile int32_t gPsciStandbyProbeRc = 0x7fffffff;
 static uint64_t gPsciResetEntry = 0;
-static struct armcpu_psci_core gPsciCore[ARMCPU_SMP_SLOTS] __attribute__ ((aligned (128)));
+static struct armcpu_psci_core *gPsciCore = nullptr;
 static const uint32_t kVirtualTimerPpi = 27;
 static bool psciConduit (bool *hvc);
 static void armcpuPlatformSleep (boolean_t bootCpu);
@@ -704,11 +705,17 @@ bool ArmCpu::start (IOService *provider)
     if (psciIdle > ARMCPU_PSCI_MODE_ADAPTIVE) { psciIdle = ARMCPU_PSCI_MODE_ADAPTIVE; }
     if (psciIdle != 0 && &arm64_platform_idle_enter_hook && &arm64_platform_idle_resume_hook &&
         !skipGic && psciConduit (&gPsciIdleHvc)) {
-      gPsciResetEntry = static_cast<uint64_t> (ml_static_vtop (reinterpret_cast<vm_offset_t> (LowResetVectorBase)));
-      __atomic_store_n (&gPsciIdleMode, psciIdle, __ATOMIC_RELEASE);
-      gPsciIdleInstalled = true;
-      arm64_platform_idle_enter_hook = &ArmCpu::psciIdleEnter;
-      arm64_platform_idle_resume_hook = &ArmCpu::psciIdleResume;
+      const size_t psciBytes = sizeof (struct armcpu_psci_core) * ARMCPU_SMP_SLOTS;
+      struct armcpu_psci_core *slots = static_cast<struct armcpu_psci_core *> (IOMallocData (psciBytes));
+      if (slots != nullptr) {
+        bzero (slots, psciBytes);
+        gPsciCore = slots;
+        gPsciResetEntry = static_cast<uint64_t> (ml_static_vtop (reinterpret_cast<vm_offset_t> (LowResetVectorBase)));
+        __atomic_store_n (&gPsciIdleMode, psciIdle, __ATOMIC_RELEASE);
+        gPsciIdleInstalled = true;
+        arm64_platform_idle_enter_hook = &ArmCpu::psciIdleEnter;
+        arm64_platform_idle_resume_hook = &ArmCpu::psciIdleResume;
+      }
     }
   }
   cpuName = OSSymbol::withCStringNoCopy ("ARM architectural boot CPU");
@@ -996,7 +1003,7 @@ void ArmCpu::idleNotify (cpu_id_t cpu, boolean_t enter, uint64_t *)
   }
   if (core.idleSince == 0) { return; }
   const uint64_t ticks = now - core.idleSince;
-  if (gPsciIdleInstalled && gCounterHz != 0) {
+  if (gPsciIdleInstalled && gPsciCore != nullptr && gCounterHz != 0) {
     armcpu_psci_record_exit (&gPsciCore[id], ticks * 1000000ULL / gCounterHz);
   }
   if (gStats) {
@@ -1020,7 +1027,7 @@ extern "C" int armcpu_psci_idle_control (int set, int value)
 boolean_t ArmCpu::psciIdleEnter (cpu_id_t cpu, boolean_t noLocalTimer, boolean_t (*migrateLocalTimers) (void))
 {
   ArmCpu *self = static_cast<ArmCpu *> (cpu);
-  if (self == nullptr) { return FALSE; }
+  if (self == nullptr || gPsciCore == nullptr) { return FALSE; }
   const uint32_t id = self->logicalId & 7;
   armcpu_psci_core &pc = gPsciCore[id];
   const uint32_t mode = __atomic_load_n (&gPsciIdleMode, __ATOMIC_ACQUIRE);
@@ -1066,7 +1073,7 @@ boolean_t ArmCpu::psciIdleEnter (cpu_id_t cpu, boolean_t noLocalTimer, boolean_t
 void ArmCpu::psciIdleResume (cpu_id_t cpu)
 {
   ArmCpu *self = static_cast<ArmCpu *> (cpu);
-  if (self == nullptr) { return; }
+  if (self == nullptr || gPsciCore == nullptr) { return; }
   const uint32_t id = self->logicalId & 7;
   armcpu_psci_core &pc = gPsciCore[id];
   armcpu_psci_note_resume (&pc);
@@ -1709,17 +1716,21 @@ extern "C" unsigned armcpu_stats_row (unsigned index, char *row, unsigned size)
   }
   if (index == 1) {
     uint64_t att = 0, pd = 0, inl = 0, err = 0, mig = 0, skt = 0, sks = 0, gicr = 0;
+    uint64_t pdCpu[ARMCPU_SMP_SLOTS] = {};
     int32_t lastErr = 0;
-    for (unsigned c = 0; c < ARMCPU_SMP_SLOTS; c++) {
-      att += gPsciCore[c].attempts;
-      pd += gPsciCore[c].powerdowns;
-      inl += gPsciCore[c].inline_ret;
-      err += gPsciCore[c].errors;
-      mig += gPsciCore[c].migrated;
-      skt += gPsciCore[c].skip_timer;
-      sks += gPsciCore[c].skip_short;
-      gicr += gPsciCore[c].gicr_rewakes;
-      if (gPsciCore[c].last_err != 0) { lastErr = gPsciCore[c].last_err; }
+    if (gPsciCore != nullptr) {
+      for (unsigned c = 0; c < ARMCPU_SMP_SLOTS; c++) {
+        att += gPsciCore[c].attempts;
+        pd += gPsciCore[c].powerdowns;
+        pdCpu[c] = gPsciCore[c].powerdowns;
+        inl += gPsciCore[c].inline_ret;
+        err += gPsciCore[c].errors;
+        mig += gPsciCore[c].migrated;
+        skt += gPsciCore[c].skip_timer;
+        sks += gPsciCore[c].skip_short;
+        gicr += gPsciCore[c].gicr_rewakes;
+        if (gPsciCore[c].last_err != 0) { lastErr = gPsciCore[c].last_err; }
+      }
     }
     snprintf (row, size,
               "[cpu psci] mode=%u ready=%u probe_rc=%d att=%llu pd=%llu inl=%llu err=%llu last=%d mig=%llu skt=%llu sks=%llu gicr=%llu | pd_cpu=%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu",
@@ -1730,10 +1741,10 @@ extern "C" unsigned armcpu_stats_row (unsigned index, char *row, unsigned size)
               static_cast<unsigned long long> (inl), static_cast<unsigned long long> (err), lastErr,
               static_cast<unsigned long long> (mig), static_cast<unsigned long long> (skt),
               static_cast<unsigned long long> (sks), static_cast<unsigned long long> (gicr),
-              static_cast<unsigned long long> (gPsciCore[0].powerdowns), static_cast<unsigned long long> (gPsciCore[1].powerdowns),
-              static_cast<unsigned long long> (gPsciCore[2].powerdowns), static_cast<unsigned long long> (gPsciCore[3].powerdowns),
-              static_cast<unsigned long long> (gPsciCore[4].powerdowns), static_cast<unsigned long long> (gPsciCore[5].powerdowns),
-              static_cast<unsigned long long> (gPsciCore[6].powerdowns), static_cast<unsigned long long> (gPsciCore[7].powerdowns));
+              static_cast<unsigned long long> (pdCpu[0]), static_cast<unsigned long long> (pdCpu[1]),
+              static_cast<unsigned long long> (pdCpu[2]), static_cast<unsigned long long> (pdCpu[3]),
+              static_cast<unsigned long long> (pdCpu[4]), static_cast<unsigned long long> (pdCpu[5]),
+              static_cast<unsigned long long> (pdCpu[6]), static_cast<unsigned long long> (pdCpu[7]));
     return static_cast<unsigned> (strnlen (row, size));
   }
   if (!gStats) { return 0; }

@@ -41,7 +41,7 @@ struct armcpu_psci_core {
     uint64_t skip_timer;
     uint64_t skip_short;
     uint64_t gicr_rewakes;
-};
+} __attribute__((aligned(128)));
 
 static inline void armcpu_psci_record_exit(struct armcpu_psci_core *c, uint64_t idle_us)
 {
