@@ -115,11 +115,12 @@ static bool gSleepEnabled = false;                         // platform-sleep=1
 static bool gSleepHvc = false;                             // the PSCI conduit, from /psci
 static uint32_t gSleepWakeAfterS = 0;                      // platform-sleep-wake-after=<seconds>; 0 none
 static const struct armcpu_sleep_board *volatile gSleepBoard = nullptr;
-// Opt-in PSCI CPU_SUSPEND idle core power-down (boot-arg armcpu-psci-idle=1|2|3; ArmCpuPsciIdle.h).
+// Opt-in PSCI CPU_SUSPEND idle core power-down (boot-arg armcpu-psci-idle=1|2|3|4; ArmCpuPsciIdle.h).
 static bool gPsciIdleInstalled = false;
 static bool gPsciIdleHvc = false;
 static volatile uint32_t gPsciIdleMode = ARMCPU_PSCI_MODE_OFF;
 static volatile uint32_t gPsciIdleReady = 0;
+static volatile uint32_t gPsciParkedMask = 0;
 static uint64_t gPsciResetEntry = 0;
 static struct armcpu_psci_core *gPsciCore = nullptr;
 static const uint32_t kVirtualTimerPpi = 27;
@@ -388,6 +389,8 @@ static int32_t gSpiCpuArg = -1;            // -1: auto P-core RR (excl. prime); 
 static volatile uint32_t gSmpSpiReady = 0;
 static volatile uint32_t gSpiSleepPendingRestore = 0;
 static uint32_t gSpiRrCursor = 0;
+static volatile uint32_t gSpiParkedToBoot = 0;
+static uint32_t gSpiNormalTargetMask = 0;
 static IOLock *gSpiRegistrationLock;
 extern "C" {
 volatile uint32_t armcpu_spi_target_mask = 0;
@@ -840,7 +843,10 @@ static void retargetSpisAfterSmp (void)
   __atomic_store_n (&gSmpSpiReady, 1U, __ATOMIC_RELEASE);
   uint32_t targetMask = 0;
   (void)spiSelectAffinity (0, &targetMask);
-  armcpu_spi_target_mask = targetMask;
+  gSpiNormalTargetMask = targetMask;
+  armcpu_spi_target_mask = (__atomic_load_n (&gSpiParkedToBoot, __ATOMIC_ACQUIRE) != 0)
+                             ? (1U << (gBootLogicalId & 7))
+                             : targetMask;
   if (gSpiCpuArg != 0) {
     const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
     uint32_t moved = 0;
@@ -854,7 +860,9 @@ static void retargetSpisAfterSmp (void)
       const uint64_t target = spiSelectAffinity (gSpiRrCursor++, nullptr);
       gSpi[slot].targetAffinity = target;
       if (target != gBootAffinity) {
-        write64 (gDist, 0x6000 + 8 * intid, target);
+        if (__atomic_load_n (&gSpiParkedToBoot, __ATOMIC_ACQUIRE) == 0) {
+          write64 (gDist, 0x6000 + 8 * intid, target);
+        }
         ++moved;
       }
     }
@@ -871,6 +879,10 @@ static void restoreSpisAfterSleep (void)
   if (gExpectedOnlineMask == 0 || (online & gExpectedOnlineMask) != gExpectedOnlineMask) { return; }
   uint32_t pending = 1;
   if (!__atomic_compare_exchange_n (&gSpiSleepPendingRestore, &pending, 0U, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) { return; }
+  if (__atomic_load_n (&gSpiParkedToBoot, __ATOMIC_ACQUIRE) != 0) {
+    armcpu_spi_target_mask = 1U << (gBootLogicalId & 7);
+    return;
+  }
   const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
   for (uint32_t slot = 0; slot < used; slot++) {
     const uint32_t intid = gSpi[slot].id;
@@ -882,6 +894,7 @@ static void restoreSpisAfterSleep (void)
     const uint64_t target = gSpi[slot].targetAffinity;
     if (target != 0 && target != gBootAffinity) { write64 (gDist, 0x6000 + 8 * intid, target); }
   }
+  if (gSpiNormalTargetMask != 0) { armcpu_spi_target_mask = gSpiNormalTargetMask; }
   __asm__ volatile ("dsb sy" ::: "memory");
 }
 
@@ -1023,6 +1036,60 @@ extern "C" int armcpu_psci_idle_control (int set, int value)
   return 0;
 }
 
+extern "C" void armcpu_psci_set_parked_mask (uint32_t mask)
+{
+  mask &= 0xffU & ~(1U << (gBootLogicalId & 7));
+  __atomic_store_n (&gPsciParkedMask, mask, __ATOMIC_RELEASE);
+}
+
+// Temporarily routes every registered peripheral SPI to the boot core (park != 0) so parked
+// secondary cores do not wake for peripheral IRQs, or restores each SPI's normal targetAffinity
+// (park == 0). Coordinates with restoreSpisAfterSleep() via gSpiParkedToBoot.
+extern "C" int armcpu_spi_park_to_boot (int park)
+{
+  if (gDist == 0 || armcpu_gic_ready == 0) { return -1; }
+  IOLock *lock = spiRegistrationLock ();
+  if (lock == nullptr) { return -1; }
+  IOLockLock (lock);
+  if (__atomic_load_n (&gSmpSpiReady, __ATOMIC_ACQUIRE) == 0 || gSpiCpuArg == 0) {
+    IOLockUnlock (lock);
+    return 0;
+  }
+  const uint32_t want = park != 0 ? 1U : 0U;
+  if (__atomic_load_n (&gSpiParkedToBoot, __ATOMIC_ACQUIRE) == want) {
+    IOLockUnlock (lock);
+    return 0;
+  }
+  if (want == 0 && gExpectedOnlineMask != 0) {
+    const uint32_t online = __atomic_load_n (&gCoreOnlineMask, __ATOMIC_ACQUIRE);
+    if ((online & gExpectedOnlineMask) != gExpectedOnlineMask) {
+      IOLockUnlock (lock);
+      return -1;
+    }
+  }
+  const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
+  for (uint32_t slot = 0; slot < used; slot++) {
+    const uint32_t intid = gSpi[slot].id;
+    bool dup = false;
+    for (uint32_t prev = 0; prev < slot; prev++) {
+      if (gSpi[prev].id == intid) { dup = true; break; }
+    }
+    if (dup) { continue; }
+    const uint64_t target = want != 0 ? gBootAffinity
+                                      : (gSpi[slot].targetAffinity != 0 ? gSpi[slot].targetAffinity : gBootAffinity);
+    write64 (gDist, 0x6000 + 8 * intid, target);
+  }
+  __asm__ volatile ("dsb sy" ::: "memory");
+  __atomic_store_n (&gSpiParkedToBoot, want, __ATOMIC_RELEASE);
+  if (want != 0) {
+    armcpu_spi_target_mask = 1U << (gBootLogicalId & 7);
+  } else if (gSpiNormalTargetMask != 0) {
+    armcpu_spi_target_mask = gSpiNormalTargetMask;
+  }
+  IOLockUnlock (lock);
+  return 0;
+}
+
 boolean_t ArmCpu::psciIdleEnter (cpu_id_t cpu, boolean_t noLocalTimer, boolean_t (*migrateLocalTimers) (void))
 {
   ArmCpu *self = static_cast<ArmCpu *> (cpu);
@@ -1035,10 +1102,13 @@ boolean_t ArmCpu::psciIdleEnter (cpu_id_t cpu, boolean_t noLocalTimer, boolean_t
                         ml_is_quiescing ();
   const bool panelOff = (&native_legacy_panel_off != nullptr && __atomic_load_n (&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0);
   const bool activeGpu = (&sheng_sched_has_active_gpu_render != nullptr && sheng_sched_has_active_gpu_render ());
+  const uint32_t parkedMask = __atomic_load_n (&gPsciParkedMask, __ATOMIC_ACQUIRE);
 
-  if (!armcpu_psci_should_enter (&pc, mode, id, self->secondary ? 1 : 0, ready ? 1 : 0, sleeping ? 1 : 0,
-                                 panelOff ? 1 : 0, activeGpu ? 1 : 0)) {
-    const bool eligibleCore = self->secondary && (mode != ARMCPU_PSCI_MODE_CANARY || id == ARMCPU_PSCI_CANARY_CPU);
+  if (!armcpu_psci_should_enter_ex (&pc, mode, id, self->secondary ? 1 : 0, ready ? 1 : 0, sleeping ? 1 : 0,
+                                    panelOff ? 1 : 0, activeGpu ? 1 : 0, parkedMask)) {
+    const bool eligibleCore = self->secondary &&
+        (mode != ARMCPU_PSCI_MODE_CANARY || id == ARMCPU_PSCI_CANARY_CPU) &&
+        (mode != ARMCPU_PSCI_MODE_PARKED || (parkedMask & (1U << id)) != 0);
     if (mode != 0 && eligibleCore && ready && !sleeping &&
         (panelOff || (mode == ARMCPU_PSCI_MODE_ADAPTIVE && !activeGpu))) {
       pc.skip_short = pc.skip_short + 1;
@@ -1597,7 +1667,8 @@ static IOReturn spiAttachUnlocked (uint32_t intid, bool edge, void (*handler) (v
   const uint64_t targetAffinity = (__atomic_load_n (&gSmpSpiReady, __ATOMIC_ACQUIRE) != 0 && gSpiCpuArg != 0)
                                     ? spiSelectAffinity (gSpiRrCursor++, nullptr)
                                     : gBootAffinity;
-  write64 (gDist, 0x6000 + 8 * intid, targetAffinity);
+  const uint64_t liveAffinity = __atomic_load_n (&gSpiParkedToBoot, __ATOMIC_ACQUIRE) != 0 ? gBootAffinity : targetAffinity;
+  write64 (gDist, 0x6000 + 8 * intid, liveAffinity);
   gSpi[used] = {intid, handler, context, 0, targetAffinity};
   __atomic_store_n (&gSpiUsed, used + 1, __ATOMIC_RELEASE);
   __atomic_fetch_or (&gSpiRoutes[intid], 1U << used, __ATOMIC_RELEASE);
@@ -1726,9 +1797,10 @@ extern "C" unsigned armcpu_stats_row (unsigned index, char *row, unsigned size)
       }
     }
     snprintf (row, size,
-              "[cpu psci] mode=%u ready=%u entry=0x%llx att=%llu pd=%llu inl=%llu err=%llu last=%d mig=%llu skt=%llu sks=%llu gicr=%llu | pd_cpu=%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu",
+              "[cpu psci] mode=%u ready=%u park=0x%x entry=0x%llx att=%llu pd=%llu inl=%llu err=%llu last=%d mig=%llu skt=%llu sks=%llu gicr=%llu | pd_cpu=%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu",
               __atomic_load_n (&gPsciIdleMode, __ATOMIC_RELAXED),
               __atomic_load_n (&gPsciIdleReady, __ATOMIC_RELAXED),
+              __atomic_load_n (&gPsciParkedMask, __ATOMIC_RELAXED),
               static_cast<unsigned long long> (gPsciResetEntry),
               static_cast<unsigned long long> (att), static_cast<unsigned long long> (pd),
               static_cast<unsigned long long> (inl), static_cast<unsigned long long> (err), lastErr,

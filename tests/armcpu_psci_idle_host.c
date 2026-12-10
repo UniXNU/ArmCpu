@@ -46,6 +46,54 @@ static void test_gates_and_modes(void)
     CHECK(armcpu_psci_should_enter(&c, ARMCPU_PSCI_MODE_CANARY, 2u, 1, 1, 0, 0, 0) == 0);
 }
 
+static void test_parked_mode(void)
+{
+    struct armcpu_psci_core c;
+    memset(&c, 0, sizeof c);
+
+    // Legacy 8-arg wrapper passes parked_mask=0, so MODE_PARKED must never enter through it.
+    CHECK(armcpu_psci_should_enter(&c, ARMCPU_PSCI_MODE_PARKED, 3u, 1, 1, 0, 1, 0) == 0);
+
+    // Empty parked_mask refuses all cores even on panel_off=1.
+    for (uint32_t cpu = 0; cpu < 8u; ++cpu) {
+        CHECK(armcpu_psci_should_enter_ex(&c, ARMCPU_PSCI_MODE_PARKED, cpu, cpu != 0u, 1, 0, 1, 0, 0u) == 0);
+    }
+
+    // P-core park (0xF8 = CPU 3..7): only CPU 3..7 enter on panel_off=1; CPU 0..2 stay in WFI.
+    const uint32_t pcore_mask = 0xf8u;
+    for (uint32_t cpu = 0; cpu < 8u; ++cpu) {
+        const int expect = (cpu >= 3u) ? 1 : 0;
+        CHECK(armcpu_psci_should_enter_ex(&c, ARMCPU_PSCI_MODE_PARKED, cpu, cpu != 0u, 1, 0, 1, 0, pcore_mask) == expect);
+    }
+
+    // Full secondary park (0xFE = CPU 1..7, even if bit 0 were erroneously set): boot CPU 0 never enters.
+    CHECK(armcpu_psci_should_enter_ex(&c, ARMCPU_PSCI_MODE_PARKED, 0u, 0, 1, 0, 1, 0, 0xffu) == 0);
+    for (uint32_t cpu = 1u; cpu < 8u; ++cpu) {
+        CHECK(armcpu_psci_should_enter_ex(&c, ARMCPU_PSCI_MODE_PARKED, cpu, 1, 1, 0, 1, 0, 0xfeu) == 1);
+    }
+
+    // Bright screen (panel_off=0) never enters MODE_PARKED even after long idle streaks.
+    armcpu_psci_record_exit(&c, 20000u);
+    armcpu_psci_record_exit(&c, 20000u);
+    CHECK(armcpu_psci_should_enter_ex(&c, ARMCPU_PSCI_MODE_PARKED, 4u, 1, 1, 0, 0, 0, 0xfeu) == 0);
+
+    // Sleeping / not ready / disarmed refuse even with parked_mask set.
+    CHECK(armcpu_psci_should_enter_ex(&c, ARMCPU_PSCI_MODE_PARKED, 4u, 1, 0, 0, 1, 0, 0xfeu) == 0);
+    CHECK(armcpu_psci_should_enter_ex(&c, ARMCPU_PSCI_MODE_PARKED, 4u, 1, 1, 1, 1, 0, 0xfeu) == 0);
+    c.disarmed = 1u;
+    CHECK(armcpu_psci_should_enter_ex(&c, ARMCPU_PSCI_MODE_PARKED, 4u, 1, 1, 0, 1, 0, 0xfeu) == 0);
+    c.disarmed = 0u;
+
+    // Short-wake backoff applies in MODE_PARKED too (>= 3 sub-ms wakes pause entry until >= 1 ms idle).
+    armcpu_psci_record_exit(&c, 100u);
+    armcpu_psci_record_exit(&c, 100u);
+    CHECK(armcpu_psci_should_enter_ex(&c, ARMCPU_PSCI_MODE_PARKED, 4u, 1, 1, 0, 1, 0, 0xfeu) == 1);
+    armcpu_psci_record_exit(&c, 100u);
+    CHECK(armcpu_psci_should_enter_ex(&c, ARMCPU_PSCI_MODE_PARKED, 4u, 1, 1, 0, 1, 0, 0xfeu) == 0);
+    armcpu_psci_record_exit(&c, 1200u);
+    CHECK(armcpu_psci_should_enter_ex(&c, ARMCPU_PSCI_MODE_PARKED, 4u, 1, 1, 0, 1, 0, 0xfeu) == 1);
+}
+
 static void test_residency_predictor(void)
 {
     struct armcpu_psci_core c;
@@ -124,6 +172,7 @@ static void test_accounting_and_auto_disarm(void)
 int main(void)
 {
     test_gates_and_modes();
+    test_parked_mode();
     test_residency_predictor();
     test_accounting_and_auto_disarm();
     printf("armcpu_psci_idle_host: %u checks PASS\n", g_checks);
