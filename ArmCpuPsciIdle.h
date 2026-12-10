@@ -5,18 +5,22 @@
 #define ARMCPU_PSCI_IDLE_H
 #include <stdint.h>
 
-// PSCI 1.0/1.1 SMC64 CPU_SUSPEND function ID and SM8550 core power-collapse state.
+// PSCI 1.0/1.1 SMC64 CPU_SUSPEND function ID and SM8550 DT core rail power-collapse state.
+// SM8550 DT defines only 0x40000004 (power-down) with no retention state; never probe 0x00000001.
 #define ARMCPU_PSCI_FN_CPU_SUSPEND      UINT64_C(0xc4000001)
 #define ARMCPU_PSCI_STATE_POWERDOWN     0x40000004u
-#define ARMCPU_PSCI_STATE_STANDBY_PROBE 0x00000001u
 
 // armcpu-psci-idle modes:
 //   0 = off (plain WFI)
 //   1 = panel_off=1 only, secondary cores (CPU 1..7)
 //   2 = panel_off=1 + bright-screen adaptive idle (>= 8 ms residency streak, suppressed during active GPU render)
+//   3 = canary: panel_off=1 only, single E-core (CPU 2, zero peripheral SPIs routed)
 #define ARMCPU_PSCI_MODE_OFF       0u
 #define ARMCPU_PSCI_MODE_PANEL_OFF 1u
 #define ARMCPU_PSCI_MODE_ADAPTIVE  2u
+#define ARMCPU_PSCI_MODE_CANARY    3u
+#define ARMCPU_PSCI_MODE_MAX       ARMCPU_PSCI_MODE_CANARY
+#define ARMCPU_PSCI_CANARY_CPU     2u
 
 // Safety and residency thresholds matching SM8550 DT min-residency-us (6700..8136 us).
 #define ARMCPU_PSCI_BRIGHT_MIN_US     8000u
@@ -61,6 +65,7 @@ static inline void armcpu_psci_record_exit(struct armcpu_psci_core *c, uint64_t 
 static inline int armcpu_psci_should_enter(
     const struct armcpu_psci_core *c,
     uint32_t mode,
+    uint32_t cpu_id,
     int is_secondary,
     int ready,
     int sleeping,
@@ -70,10 +75,14 @@ static inline int armcpu_psci_should_enter(
     if (mode == ARMCPU_PSCI_MODE_OFF || !is_secondary || !ready || sleeping || c->disarmed) {
         return 0;
     }
+    if (mode == ARMCPU_PSCI_MODE_CANARY) {
+        if (cpu_id != ARMCPU_PSCI_CANARY_CPU || !panel_off) return 0;
+        return c->short_streak < ARMCPU_PSCI_PANEL_OFF_BACKOFF ? 1 : 0;
+    }
     if (panel_off) {
         return c->short_streak < ARMCPU_PSCI_PANEL_OFF_BACKOFF ? 1 : 0;
     }
-    if (mode < ARMCPU_PSCI_MODE_ADAPTIVE || active_gpu_render) {
+    if (mode != ARMCPU_PSCI_MODE_ADAPTIVE || active_gpu_render) {
         return 0;
     }
     return c->long_streak >= ARMCPU_PSCI_BRIGHT_STREAK ? 1 : 0;

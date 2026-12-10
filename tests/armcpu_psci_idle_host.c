@@ -19,23 +19,31 @@ static void test_gates_and_modes(void)
     memset(&c, 0, sizeof c);
 
     // Mode 0 always refuses.
-    CHECK(armcpu_psci_should_enter(&c, ARMCPU_PSCI_MODE_OFF, 1, 1, 0, 1, 0) == 0);
+    CHECK(armcpu_psci_should_enter(&c, ARMCPU_PSCI_MODE_OFF, 2u, 1, 1, 0, 1, 0) == 0);
     // Boot CPU (is_secondary == 0) always refuses.
-    CHECK(armcpu_psci_should_enter(&c, ARMCPU_PSCI_MODE_ADAPTIVE, 0, 1, 0, 1, 0) == 0);
+    CHECK(armcpu_psci_should_enter(&c, ARMCPU_PSCI_MODE_ADAPTIVE, 0u, 0, 1, 0, 1, 0) == 0);
     // Not ready or system sleeping always refuses.
-    CHECK(armcpu_psci_should_enter(&c, ARMCPU_PSCI_MODE_PANEL_OFF, 1, 0, 0, 1, 0) == 0);
-    CHECK(armcpu_psci_should_enter(&c, ARMCPU_PSCI_MODE_PANEL_OFF, 1, 1, 1, 1, 0) == 0);
+    CHECK(armcpu_psci_should_enter(&c, ARMCPU_PSCI_MODE_PANEL_OFF, 2u, 1, 0, 0, 1, 0) == 0);
+    CHECK(armcpu_psci_should_enter(&c, ARMCPU_PSCI_MODE_PANEL_OFF, 2u, 1, 1, 1, 1, 0) == 0);
 
-    // Mode 1: enters on panel_off=1 immediately, never on bright screen even after long idle streak.
-    CHECK(armcpu_psci_should_enter(&c, ARMCPU_PSCI_MODE_PANEL_OFF, 1, 1, 0, 1, 0) == 1);
-    CHECK(armcpu_psci_should_enter(&c, ARMCPU_PSCI_MODE_PANEL_OFF, 1, 1, 0, 0, 0) == 0);
+    // Mode 3 (canary): ONLY CPU 2, ONLY on panel_off=1.
+    CHECK(armcpu_psci_should_enter(&c, ARMCPU_PSCI_MODE_CANARY, 2u, 1, 1, 0, 1, 0) == 1);
+    CHECK(armcpu_psci_should_enter(&c, ARMCPU_PSCI_MODE_CANARY, 2u, 1, 1, 0, 0, 0) == 0);
+    CHECK(armcpu_psci_should_enter(&c, ARMCPU_PSCI_MODE_CANARY, 1u, 1, 1, 0, 1, 0) == 0);
+    CHECK(armcpu_psci_should_enter(&c, ARMCPU_PSCI_MODE_CANARY, 3u, 1, 1, 0, 1, 0) == 0);
+
+    // Mode 1: enters on panel_off=1 immediately for any secondary core, never on bright screen.
+    CHECK(armcpu_psci_should_enter(&c, ARMCPU_PSCI_MODE_PANEL_OFF, 3u, 1, 1, 0, 1, 0) == 1);
+    CHECK(armcpu_psci_should_enter(&c, ARMCPU_PSCI_MODE_PANEL_OFF, 3u, 1, 1, 0, 0, 0) == 0);
     armcpu_psci_record_exit(&c, 20000u);
     armcpu_psci_record_exit(&c, 20000u);
-    CHECK(armcpu_psci_should_enter(&c, ARMCPU_PSCI_MODE_PANEL_OFF, 1, 1, 0, 0, 0) == 0);
+    CHECK(armcpu_psci_should_enter(&c, ARMCPU_PSCI_MODE_PANEL_OFF, 3u, 1, 1, 0, 0, 0) == 0);
 
     // Mode 2: enters on bright screen once >= 2 consecutive >= 8 ms idles occurred, unless active GPU render.
-    CHECK(armcpu_psci_should_enter(&c, ARMCPU_PSCI_MODE_ADAPTIVE, 1, 1, 0, 0, 0) == 1);
-    CHECK(armcpu_psci_should_enter(&c, ARMCPU_PSCI_MODE_ADAPTIVE, 1, 1, 0, 0, 1) == 0);
+    CHECK(armcpu_psci_should_enter(&c, ARMCPU_PSCI_MODE_ADAPTIVE, 3u, 1, 1, 0, 0, 0) == 1);
+    CHECK(armcpu_psci_should_enter(&c, ARMCPU_PSCI_MODE_ADAPTIVE, 3u, 1, 1, 0, 0, 1) == 0);
+    // Canary stays strictly off on bright screen even after long streak.
+    CHECK(armcpu_psci_should_enter(&c, ARMCPU_PSCI_MODE_CANARY, 2u, 1, 1, 0, 0, 0) == 0);
 }
 
 static void test_residency_predictor(void)
@@ -44,34 +52,34 @@ static void test_residency_predictor(void)
     memset(&c, 0, sizeof c);
 
     // Bright screen needs 2 consecutive >= 8000 us periods.
-    CHECK(armcpu_psci_should_enter(&c, ARMCPU_PSCI_MODE_ADAPTIVE, 1, 1, 0, 0, 0) == 0);
+    CHECK(armcpu_psci_should_enter(&c, ARMCPU_PSCI_MODE_ADAPTIVE, 4u, 1, 1, 0, 0, 0) == 0);
     armcpu_psci_record_exit(&c, 7999u);
     CHECK(c.long_streak == 0u && c.short_streak == 0u);
     armcpu_psci_record_exit(&c, 8000u);
     CHECK(c.long_streak == 1u);
-    CHECK(armcpu_psci_should_enter(&c, ARMCPU_PSCI_MODE_ADAPTIVE, 1, 1, 0, 0, 0) == 0);
+    CHECK(armcpu_psci_should_enter(&c, ARMCPU_PSCI_MODE_ADAPTIVE, 4u, 1, 1, 0, 0, 0) == 0);
     armcpu_psci_record_exit(&c, 12000u);
     CHECK(c.long_streak == 2u);
-    CHECK(armcpu_psci_should_enter(&c, ARMCPU_PSCI_MODE_ADAPTIVE, 1, 1, 0, 0, 0) == 1);
+    CHECK(armcpu_psci_should_enter(&c, ARMCPU_PSCI_MODE_ADAPTIVE, 4u, 1, 1, 0, 0, 0) == 1);
 
     // Single short wake (< 8000 us) immediately backs off bright screen.
     armcpu_psci_record_exit(&c, 500u);
     CHECK(c.long_streak == 0u && c.short_streak == 1u);
-    CHECK(armcpu_psci_should_enter(&c, ARMCPU_PSCI_MODE_ADAPTIVE, 1, 1, 0, 0, 0) == 0);
+    CHECK(armcpu_psci_should_enter(&c, ARMCPU_PSCI_MODE_ADAPTIVE, 4u, 1, 1, 0, 0, 0) == 0);
 
     // On panel_off=1, 1..2 sub-ms wakes still allow power-down; 3 consecutive < 1000 us wakes back off.
-    CHECK(armcpu_psci_should_enter(&c, ARMCPU_PSCI_MODE_PANEL_OFF, 1, 1, 0, 1, 0) == 1);
+    CHECK(armcpu_psci_should_enter(&c, ARMCPU_PSCI_MODE_PANEL_OFF, 4u, 1, 1, 0, 1, 0) == 1);
     armcpu_psci_record_exit(&c, 200u);
     CHECK(c.short_streak == 2u);
-    CHECK(armcpu_psci_should_enter(&c, ARMCPU_PSCI_MODE_PANEL_OFF, 1, 1, 0, 1, 0) == 1);
+    CHECK(armcpu_psci_should_enter(&c, ARMCPU_PSCI_MODE_PANEL_OFF, 4u, 1, 1, 0, 1, 0) == 1);
     armcpu_psci_record_exit(&c, 150u);
     CHECK(c.short_streak == 3u);
-    CHECK(armcpu_psci_should_enter(&c, ARMCPU_PSCI_MODE_PANEL_OFF, 1, 1, 0, 1, 0) == 0);
+    CHECK(armcpu_psci_should_enter(&c, ARMCPU_PSCI_MODE_PANEL_OFF, 4u, 1, 1, 0, 1, 0) == 0);
 
     // One >= 1000 us idle clears short_streak and re-enables panel_off power-down.
     armcpu_psci_record_exit(&c, 1000u);
     CHECK(c.short_streak == 0u);
-    CHECK(armcpu_psci_should_enter(&c, ARMCPU_PSCI_MODE_PANEL_OFF, 1, 1, 0, 1, 0) == 1);
+    CHECK(armcpu_psci_should_enter(&c, ARMCPU_PSCI_MODE_PANEL_OFF, 4u, 1, 1, 0, 1, 0) == 1);
 }
 
 static void test_accounting_and_auto_disarm(void)
@@ -103,7 +111,7 @@ static void test_accounting_and_auto_disarm(void)
     fail.in_flight = 1u;
     armcpu_psci_note_inline(&fail, -2);
     CHECK(fail.disarmed == 1u && fail.errors == ARMCPU_PSCI_MAX_CONSEC_ERRORS && fail.last_err == -2);
-    CHECK(armcpu_psci_should_enter(&fail, ARMCPU_PSCI_MODE_PANEL_OFF, 1, 1, 0, 1, 0) == 0);
+    CHECK(armcpu_psci_should_enter(&fail, ARMCPU_PSCI_MODE_PANEL_OFF, 2u, 1, 1, 0, 1, 0) == 0);
 
     // If a core previously succeeded, transient errors (e.g. PSCI_DENIED) do not permanently disarm.
     for (unsigned i = 0; i < ARMCPU_PSCI_MAX_CONSEC_ERRORS + 2u; ++i) {

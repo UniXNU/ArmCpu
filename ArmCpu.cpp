@@ -115,13 +115,11 @@ static bool gSleepEnabled = false;                         // platform-sleep=1
 static bool gSleepHvc = false;                             // the PSCI conduit, from /psci
 static uint32_t gSleepWakeAfterS = 0;                      // platform-sleep-wake-after=<seconds>; 0 none
 static const struct armcpu_sleep_board *volatile gSleepBoard = nullptr;
-// Opt-in PSCI CPU_SUSPEND idle core power-down (boot-arg armcpu-psci-idle=1|2; ArmCpuPsciIdle.h).
+// Opt-in PSCI CPU_SUSPEND idle core power-down (boot-arg armcpu-psci-idle=1|2|3; ArmCpuPsciIdle.h).
 static bool gPsciIdleInstalled = false;
 static bool gPsciIdleHvc = false;
 static volatile uint32_t gPsciIdleMode = ARMCPU_PSCI_MODE_OFF;
 static volatile uint32_t gPsciIdleReady = 0;
-static volatile uint32_t gPsciStandbyProbed = 0;
-static volatile int32_t gPsciStandbyProbeRc = 0x7fffffff;
 static uint64_t gPsciResetEntry = 0;
 static struct armcpu_psci_core *gPsciCore = nullptr;
 static const uint32_t kVirtualTimerPpi = 27;
@@ -702,15 +700,16 @@ bool ArmCpu::start (IOService *provider)
     }
     unsigned psciIdle = 0;
     PE_parse_boot_argn ("armcpu-psci-idle", &psciIdle, sizeof (psciIdle));
-    if (psciIdle > ARMCPU_PSCI_MODE_ADAPTIVE) { psciIdle = ARMCPU_PSCI_MODE_ADAPTIVE; }
+    if (psciIdle > ARMCPU_PSCI_MODE_MAX) { psciIdle = ARMCPU_PSCI_MODE_MAX; }
     if (psciIdle != 0 && &arm64_platform_idle_enter_hook && &arm64_platform_idle_resume_hook &&
         !skipGic && psciConduit (&gPsciIdleHvc)) {
+      const uint64_t resetEntry = static_cast<uint64_t> (ml_static_vtop (reinterpret_cast<vm_offset_t> (LowResetVectorBase)));
       const size_t psciBytes = sizeof (struct armcpu_psci_core) * ARMCPU_SMP_SLOTS;
-      struct armcpu_psci_core *slots = static_cast<struct armcpu_psci_core *> (IOMallocData (psciBytes));
+      struct armcpu_psci_core *slots = resetEntry != 0 ? static_cast<struct armcpu_psci_core *> (IOMallocData (psciBytes)) : nullptr;
       if (slots != nullptr) {
         bzero (slots, psciBytes);
         gPsciCore = slots;
-        gPsciResetEntry = static_cast<uint64_t> (ml_static_vtop (reinterpret_cast<vm_offset_t> (LowResetVectorBase)));
+        gPsciResetEntry = resetEntry;
         __atomic_store_n (&gPsciIdleMode, psciIdle, __ATOMIC_RELEASE);
         gPsciIdleInstalled = true;
         arm64_platform_idle_enter_hook = &ArmCpu::psciIdleEnter;
@@ -1019,7 +1018,7 @@ extern "C" int armcpu_psci_idle_control (int set, int value)
 {
   if (!gPsciIdleInstalled) { return -1; }
   if (!set) { return static_cast<int> (__atomic_load_n (&gPsciIdleMode, __ATOMIC_ACQUIRE)); }
-  if (value < 0 || value > static_cast<int> (ARMCPU_PSCI_MODE_ADAPTIVE)) { return -2; }
+  if (value < 0 || value > static_cast<int> (ARMCPU_PSCI_MODE_MAX)) { return -2; }
   __atomic_store_n (&gPsciIdleMode, static_cast<uint32_t> (value), __ATOMIC_RELEASE);
   return 0;
 }
@@ -1027,7 +1026,7 @@ extern "C" int armcpu_psci_idle_control (int set, int value)
 boolean_t ArmCpu::psciIdleEnter (cpu_id_t cpu, boolean_t noLocalTimer, boolean_t (*migrateLocalTimers) (void))
 {
   ArmCpu *self = static_cast<ArmCpu *> (cpu);
-  if (self == nullptr || gPsciCore == nullptr) { return FALSE; }
+  if (self == nullptr || gPsciCore == nullptr || gPsciResetEntry == 0) { return FALSE; }
   const uint32_t id = self->logicalId & 7;
   armcpu_psci_core &pc = gPsciCore[id];
   const uint32_t mode = __atomic_load_n (&gPsciIdleMode, __ATOMIC_ACQUIRE);
@@ -1037,17 +1036,11 @@ boolean_t ArmCpu::psciIdleEnter (cpu_id_t cpu, boolean_t noLocalTimer, boolean_t
   const bool panelOff = (&native_legacy_panel_off != nullptr && __atomic_load_n (&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0);
   const bool activeGpu = (&sheng_sched_has_active_gpu_render != nullptr && sheng_sched_has_active_gpu_render ());
 
-  // One-shot retention standby probe on the first eligible secondary idle to record EL3 support.
-  if (ready && !sleeping && self->secondary &&
-      __atomic_load_n (&gPsciStandbyProbed, __ATOMIC_RELAXED) == 0 &&
-      __atomic_exchange_n (&gPsciStandbyProbed, 1U, __ATOMIC_ACQ_REL) == 0) {
-    const int64_t prc = psciCall (gPsciIdleHvc, ARMCPU_PSCI_FN_CPU_SUSPEND, ARMCPU_PSCI_STATE_STANDBY_PROBE, 0, 0);
-    __atomic_store_n (&gPsciStandbyProbeRc, static_cast<int32_t> (prc), __ATOMIC_RELEASE);
-  }
-
-  if (!armcpu_psci_should_enter (&pc, mode, self->secondary ? 1 : 0, ready ? 1 : 0, sleeping ? 1 : 0,
+  if (!armcpu_psci_should_enter (&pc, mode, id, self->secondary ? 1 : 0, ready ? 1 : 0, sleeping ? 1 : 0,
                                  panelOff ? 1 : 0, activeGpu ? 1 : 0)) {
-    if (mode != 0 && self->secondary && ready && !sleeping && (panelOff || (mode >= ARMCPU_PSCI_MODE_ADAPTIVE && !activeGpu))) {
+    const bool eligibleCore = self->secondary && (mode != ARMCPU_PSCI_MODE_CANARY || id == ARMCPU_PSCI_CANARY_CPU);
+    if (mode != 0 && eligibleCore && ready && !sleeping &&
+        (panelOff || (mode == ARMCPU_PSCI_MODE_ADAPTIVE && !activeGpu))) {
       pc.skip_short = pc.skip_short + 1;
     }
     return FALSE;
@@ -1733,10 +1726,10 @@ extern "C" unsigned armcpu_stats_row (unsigned index, char *row, unsigned size)
       }
     }
     snprintf (row, size,
-              "[cpu psci] mode=%u ready=%u probe_rc=%d att=%llu pd=%llu inl=%llu err=%llu last=%d mig=%llu skt=%llu sks=%llu gicr=%llu | pd_cpu=%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu",
+              "[cpu psci] mode=%u ready=%u entry=0x%llx att=%llu pd=%llu inl=%llu err=%llu last=%d mig=%llu skt=%llu sks=%llu gicr=%llu | pd_cpu=%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu",
               __atomic_load_n (&gPsciIdleMode, __ATOMIC_RELAXED),
               __atomic_load_n (&gPsciIdleReady, __ATOMIC_RELAXED),
-              __atomic_load_n (&gPsciStandbyProbeRc, __ATOMIC_RELAXED),
+              static_cast<unsigned long long> (gPsciResetEntry),
               static_cast<unsigned long long> (att), static_cast<unsigned long long> (pd),
               static_cast<unsigned long long> (inl), static_cast<unsigned long long> (err), lastErr,
               static_cast<unsigned long long> (mig), static_cast<unsigned long long> (skt),
