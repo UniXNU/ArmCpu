@@ -32,7 +32,9 @@ struct armcpu_sleep_board {
 #define ARMCPU_SLEEP_BOARD_SIZE 56u
 
 // Storm: a line kept firing after the board turned it down, and masking it left nothing to wake the system, so it woke.
-enum armcpu_wake_reason {ArmcpuWakeNone, ArmcpuWakeSource, ArmcpuWakeTimer, ArmcpuWakeStorm};
+// Powerdown: the boot core's deep wait (platform-sleep-psci) lost power and came back through the reset vector; the wake source is
+// read from the distributor's pending bits afterwards.
+enum armcpu_wake_reason {ArmcpuWakeNone, ArmcpuWakeSource, ArmcpuWakeTimer, ArmcpuWakeStorm, ArmcpuWakePowerdown};
 
 // phase: 1 in the hook, 2 the other cores off, 3 waiting, 4 woken, 5 restored (the last one reached shows where a hang stopped).
 // masked: storming lines turned off for the rest of a sleep; ticks: board ticks; unarmed: sleeps that returned at once, nothing armed.
@@ -119,6 +121,41 @@ static inline int armcpu_sleep_storm(struct armcpu_sleep_storm *s, uint32_t inti
     if (++s->count < ARMCPU_SLEEP_STORM_LIMIT) return 0;
     s->count = 0;
     return 1;
+}
+
+// Deep platform sleep (boot-arg platform-sleep-psci=<power_state>, for example 0x41000044 for SM8550's cluster power collapse). The
+// other cores are off (CPU_OFF), and the boot core's wait uses PSCI CPU_SUSPEND with that power_state and the kernel's reset vector
+// instead of WFI, so the hypervisor and firmware may power down the cluster. A plain WFI under Gunyah only ever reaches the shallowest
+// physical state. CPU_SUSPEND either returns inline (an interrupt was pending, or the firmware chose a shallower state) and the wait goes
+// on as after WFI, or the core loses power and wakes through XNU's reset vector into start_cpu -> arm_init_cpu, the same wake path the
+// sleep hook's return takes; ArmCpu::initCPU then finishes what the wait would have done after it. armcpu_sleep_deep[] slots:
+enum armcpu_sleep_deep_slot {
+    ArmcpuDeepState,        // the configured power_state (0: off)
+    ArmcpuDeepAttempts,     // CPU_SUSPEND calls
+    ArmcpuDeepPowerdowns,   // wakes through the reset vector
+    ArmcpuDeepInline,       // returns inline
+    ArmcpuDeepErrors,       // negative returns (then WFI for the rest of that sleep)
+    ArmcpuDeepLastRc,       // the last inline return
+    ArmcpuDeepTickRefused,  // sleeps kept on WFI because the board's tick could not be suspended
+    ArmcpuDeepLastSource,   // the wake source found pending after the last power-down (1023: none, a timer)
+    ArmcpuDeepSlotCount
+};
+#define ARMCPU_SLEEP_DEEP_SLOTS 8u
+
+// The power_state this sleep's wait uses, 0 for WFI: none configured, no reset entry, or a board tick (the watchdog ping) that could not
+// be suspended. After a power-down every timer wake is a full system wake, so a deep wait cannot carry a periodic tick.
+static inline uint32_t armcpu_sleep_deep_state(uint32_t configured, uint64_t reset_entry, int board_tick, int tick_suspended)
+{
+    if (!configured || !reset_entry) return 0;
+    if (board_tick && !tick_suspended) return 0;
+    return configured;
+}
+
+// After CPU_SUSPEND came back inline: 0 or more keeps the power_state for the next wait; an error (NOT_SUPPORTED, INVALID_PARAMETERS,
+// DENIED ...) falls back to WFI for the rest of the sleep.
+static inline uint32_t armcpu_sleep_deep_after_inline(uint32_t state, int64_t rc)
+{
+    return rc < 0 ? 0u : state;
 }
 
 #endif
