@@ -1449,6 +1449,26 @@ extern "C" int armcpu_sleep_register_deep (int (*tick_suspend) (void), void (*ti
   return 0;
 }
 
+// The deep wait's power_state at run time (UniXNU-sheng kern.unixnu_sleep_psci), as platform-sleep-psci sets it at boot; 0 turns it
+// off. Returns the state for a get, 0 for a set, -1 without platform sleep, -12 when the context cannot be allocated.
+extern "C" int armcpu_sleep_psci_control (int set, uint32_t value)
+{
+  if (!gSleepEnabled) { return -1; }
+  if (!set) { return static_cast<int> (__atomic_load_n (&gSleepPsciState, __ATOMIC_ACQUIRE)); }
+  if (value != 0 && gSleepDeep == nullptr) {
+    struct ArmcpuSleepDeepContext *context =
+      static_cast<struct ArmcpuSleepDeepContext *> (IOMallocZero (sizeof (struct ArmcpuSleepDeepContext)));
+    if (context == nullptr) { return -12; }
+    gSleepDeep = context;
+  }
+  if (gSleepResetEntry == 0) {
+    gSleepResetEntry = static_cast<uint64_t> (ml_static_vtop (reinterpret_cast<vm_offset_t> (LowResetVectorBase)));
+  }
+  __atomic_store_n (&gSleepPsciState, value, __ATOMIC_RELEASE);
+  armcpu_sleep_deep[ArmcpuDeepState] = value;
+  return 0;
+}
+
 static void cleanToMemory (const void *start, size_t length);
 
 static void sleepCoreOff (void)
