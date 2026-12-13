@@ -1558,7 +1558,9 @@ static void sleepBootWait (void)
     }
     deepState = armcpu_sleep_deep_state (gSleepPsciState, gSleepResetEntry, tickTicks != 0 ? 1 : 0, tickSuspended ? 1 : 0);
     if (deepState == 0) { armcpu_sleep_deep[ArmcpuDeepTickRefused] = armcpu_sleep_deep[ArmcpuDeepTickRefused] + 1; }
+    cleanToMemory (LowResetVectorBase, 0x10000);
     cleanToMemory (ResetHandlerData, 0x1000);
+    cleanToMemory (const_boot_args, 0x1000);
   }
   for (unsigned w = 1; w < words; w++) { write32 (gDist, 0x180 + 4 * w, 0xffffffff); }
   (void)waitClear (gDist, 0, 1U << 31);
@@ -1592,7 +1594,9 @@ static void sleepBootWait (void)
       gSleepDeep->tickSuspended = tickSuspended;
       __atomic_store_n (&gSleepDeepPending, 1U, __ATOMIC_RELEASE);
       armcpu_sleep_deep[ArmcpuDeepAttempts] = armcpu_sleep_deep[ArmcpuDeepAttempts] + 1;
-      __asm__ volatile ("dsb sy" ::: "memory");
+      cleanToMemory (gSleepDeep, sizeof (*gSleepDeep));
+      cleanToMemory (const_cast<const uint32_t *> (&gSleepDeepPending), sizeof (gSleepDeepPending));
+      cleanToMemory (const_cast<const uint32_t *> (armcpu_sleep_deep), sizeof (armcpu_sleep_deep));
       const int64_t rc = psciCall (gSleepHvc, ARMCPU_PSCI_FN_CPU_SUSPEND, deepState, gSleepResetEntry, 0);
       __atomic_store_n (&gSleepDeepPending, 0U, __ATOMIC_RELEASE);
       armcpu_sleep_deep[ArmcpuDeepInline] = armcpu_sleep_deep[ArmcpuDeepInline] + 1;
