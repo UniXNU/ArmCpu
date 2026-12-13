@@ -38,7 +38,7 @@
 // than the window, and the rendezvous panicked ("Debugger synch pending on cpu N"). So while a rendezvous is open no core powers
 // down, and the core sending its IPIs first brings back every core in a power-down and waits for them, at most
 // ARMCPU_PSCI_DEBUG_WAKE_LIMIT_US, sending the wake again every ARMCPU_PSCI_DEBUG_REKICK_US.
-#define ARMCPU_PSCI_DEBUG_WAKE_LIMIT_US 20000u
+#define ARMCPU_PSCI_DEBUG_WAKE_LIMIT_US 50000u
 #define ARMCPU_PSCI_DEBUG_REKICK_US      2000u
 
 struct armcpu_psci_core {

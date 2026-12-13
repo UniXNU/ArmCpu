@@ -336,7 +336,7 @@ static uint32_t xnu_rendezvous(struct sim *s, uint32_t self, int fixed)
     struct armcpu_psci_wake_ops ops = sim_ops(s);
     for (uint32_t c = 0; c < 8u; ++c) {
         if (c == self) continue;
-        if (fixed) (void)armcpu_psci_debug_wake(s->cores, 8u, self, 20000u, 2000u, &ops);
+        if (fixed) (void)armcpu_psci_debug_wake(s->cores, 8u, self, ARMCPU_PSCI_DEBUG_WAKE_LIMIT_US, ARMCPU_PSCI_DEBUG_REKICK_US, &ops);
         sim_kick(s, c);
     }
     const uint64_t start = s->now;
@@ -365,6 +365,12 @@ static void test_rendezvous_with_parked_cores(void)
     // Cores in WFI were never a problem and are never kicked by the wake.
     sim_init(&s, 0u, 15000u);
     CHECK(xnu_rendezvous(&s, 0u, 0) == 0u);
+    // Hardware spindump on SM8550 (cd88cg3-safe) saw parked big-core wakes approach/exceed 20 ms (most_us=19763, to=289);
+    // the configured limit must accommodate >20 ms tail wakeups with zero timeouts.
+    CHECK(ARMCPU_PSCI_DEBUG_WAKE_LIMIT_US >= 50000u);
+    sim_init(&s, 0xf8u, 25000u);
+    CHECK(xnu_rendezvous(&s, 1u, 1) == 0u);
+    for (uint32_t c = 3u; c < 8u; ++c) CHECK(s.cores[c].dbg_wakes == 1u && s.cores[c].dbg_timeouts == 0u);
 }
 
 int main(void)
