@@ -169,12 +169,214 @@ static void test_accounting_and_auto_disarm(void)
     CHECK(c.disarmed == 0u && c.last_err == -3);
 }
 
+// A simulated set of cores for the debugger rendezvous tests. Time is in ticks of 1 us; every read of the clock advances it one
+// tick. A core in a power-down (in_flight) comes back latency[c] ticks after the first kick it does not drop (lost[c] kicks are
+// dropped first, as a wake that never arrives would be).
+struct sim {
+    struct armcpu_psci_core cores[8];
+    uint64_t now;
+    uint64_t latency[8];
+    uint32_t lost[8];
+    uint64_t wake_at[8];
+    uint32_t kicks[8];
+};
+
+static void sim_init(struct sim *s, uint32_t down_mask, uint64_t latency)
+{
+    memset(s, 0, sizeof *s);
+    for (uint32_t c = 0; c < 8u; ++c) {
+        s->latency[c] = latency;
+        if ((down_mask & (1u << c)) != 0u) s->cores[c].in_flight = 1u;
+    }
+}
+
+static void sim_run_to(struct sim *s, uint64_t t)
+{
+    s->now = t;
+    for (uint32_t c = 0; c < 8u; ++c) {
+        if (s->wake_at[c] != 0u && s->wake_at[c] <= t) {
+            s->wake_at[c] = 0u;
+            armcpu_psci_note_resume(&s->cores[c]);
+        }
+    }
+}
+
+static uint64_t sim_now(void *ctx)
+{
+    struct sim *s = (struct sim *)ctx;
+    sim_run_to(s, s->now + 1u);
+    return s->now;
+}
+
+static void sim_kick(void *ctx, uint32_t cpu)
+{
+    struct sim *s = (struct sim *)ctx;
+    s->kicks[cpu & 7u] = s->kicks[cpu & 7u] + 1u;
+    if (s->lost[cpu & 7u] != 0u) {
+        s->lost[cpu & 7u] = s->lost[cpu & 7u] - 1u;
+        return;
+    }
+    if (s->cores[cpu & 7u].in_flight != 0u && s->wake_at[cpu & 7u] == 0u) {
+        s->wake_at[cpu & 7u] = s->now + s->latency[cpu & 7u];
+    }
+}
+
+static struct armcpu_psci_wake_ops sim_ops(struct sim *s)
+{
+    struct armcpu_psci_wake_ops ops;
+    ops.now = sim_now;
+    ops.kick = sim_kick;
+    ops.ctx = s;
+    return ops;
+}
+
+static void test_debugger_sync_gate(void)
+{
+    struct armcpu_psci_core c;
+    memset(&c, 0, sizeof c);
+
+    // While XNU's debugger rendezvous is open (mp_kdp_trap != 0, every stackshot), no core powers down, in any mode.
+    for (uint32_t mode = ARMCPU_PSCI_MODE_PANEL_OFF; mode <= ARMCPU_PSCI_MODE_MAX; ++mode) {
+        for (uint32_t cpu = 1u; cpu < 8u; ++cpu) {
+            CHECK(armcpu_psci_should_enter_v3(&c, mode, cpu, 1, 1, 0, 1, 0, 0xfeu, 1) == 0);
+            // Without a rendezvous the answer matches the extended policy.
+            CHECK(armcpu_psci_should_enter_v3(&c, mode, cpu, 1, 1, 0, 1, 0, 0xfeu, 0) ==
+                  armcpu_psci_should_enter_ex(&c, mode, cpu, 1, 1, 0, 1, 0, 0xfeu));
+        }
+    }
+    CHECK(armcpu_psci_should_enter_v3(&c, ARMCPU_PSCI_MODE_PARKED, 4u, 1, 1, 0, 1, 0, 0xf8u, 0) == 1);
+
+    // A core that set in_flight and then saw the rendezvous backs out: in_flight cleared, counted, no attempt or error.
+    c.in_flight = 1u;
+    armcpu_psci_note_debug_skip(&c);
+    CHECK(c.in_flight == 0u && c.dbg_skips == 1u && c.attempts == 0u && c.errors == 0u && c.consec_errors == 0u);
+}
+
+static void test_down_mask(void)
+{
+    struct sim s;
+    sim_init(&s, 0xf9u, 1000u);
+    // In or entering a power-down: in_flight. The sender itself is never in the mask.
+    CHECK(armcpu_psci_down_mask(s.cores, 8u, 0u) == 0xf8u);
+    CHECK(armcpu_psci_down_mask(s.cores, 8u, 3u) == 0xf1u);
+    CHECK(armcpu_psci_down_mask(s.cores, 4u, 1u) == 0x09u);
+    CHECK(armcpu_psci_down_mask(s.cores, 8u, 8u) == 0xf9u);
+    sim_init(&s, 0u, 1000u);
+    CHECK(armcpu_psci_down_mask(s.cores, 8u, 0u) == 0u);
+}
+
+static void test_debug_wake(void)
+{
+    struct sim s;
+    struct armcpu_psci_wake_ops ops;
+
+    // Nothing powered down: no kick, the clock is not even read.
+    sim_init(&s, 0u, 1000u);
+    ops = sim_ops(&s);
+    CHECK(armcpu_psci_debug_wake(s.cores, 8u, 0u, 20000u, 2000u, &ops) == 0u);
+    CHECK(s.now == 0u);
+    for (uint32_t c = 0; c < 8u; ++c) CHECK(s.kicks[c] == 0u);
+
+    // Five parked cores (3..7) each needing 15 ms: all are kicked at once, so the wait is one latency, not five.
+    sim_init(&s, 0xf8u, 15000u);
+    ops = sim_ops(&s);
+    CHECK(armcpu_psci_debug_wake(s.cores, 8u, 1u, 20000u, 2000u, &ops) == 0u);
+    CHECK(s.now >= 15000u && s.now < 15100u);
+    for (uint32_t c = 0; c < 8u; ++c) {
+        // One wake at the start, then one every 2 ms while the core is still down (2, 4, ... 14 ms): re-pending a pending SPI
+        // changes nothing.
+        CHECK(s.kicks[c] == (c >= 3u ? 8u : 0u));
+        CHECK(s.cores[c].in_flight == 0u);
+        CHECK(s.cores[c].dbg_wakes == (c >= 3u ? 1u : 0u));
+        CHECK(s.cores[c].dbg_timeouts == 0u);
+        if (c >= 3u) CHECK(s.cores[c].dbg_wait_most >= 15000u && s.cores[c].dbg_wait_most < 15100u);
+        else CHECK(s.cores[c].dbg_wait_most == 0u);
+        CHECK(s.cores[c].powerdowns == (c >= 3u ? 1u : 0u));
+    }
+
+    // The sender is never kicked even if its own slot says in_flight (it cannot be powered down while it runs this).
+    sim_init(&s, 0x11u, 500u);
+    ops = sim_ops(&s);
+    CHECK(armcpu_psci_debug_wake(s.cores, 8u, 0u, 20000u, 2000u, &ops) == 0u);
+    CHECK(s.kicks[0] == 0u && s.kicks[4] == 1u && s.cores[0].in_flight == 1u);
+
+    // A wake that never arrives is sent again every rekick interval until it gets through.
+    sim_init(&s, 0x80u, 1000u);
+    s.lost[7] = 2u;
+    ops = sim_ops(&s);
+    CHECK(armcpu_psci_debug_wake(s.cores, 8u, 0u, 20000u, 2000u, &ops) == 0u);
+    CHECK(s.kicks[7] == 3u);
+    CHECK(s.now >= 5000u && s.now < 5100u);
+    CHECK(s.cores[7].dbg_wakes == 1u && s.cores[7].dbg_wait_most >= 5000u);
+
+    // A core that does not come back within the limit: the wait ends at the limit, the core is reported and counted, and the
+    // cores that did come back are counted as woken.
+    sim_init(&s, 0x18u, 1000u);
+    s.latency[4] = 50000u;
+    ops = sim_ops(&s);
+    CHECK(armcpu_psci_debug_wake(s.cores, 8u, 0u, 20000u, 2000u, &ops) == 0x10u);
+    CHECK(s.now >= 20000u && s.now < 20100u);
+    CHECK(s.cores[3].dbg_wakes == 1u && s.cores[3].dbg_timeouts == 0u);
+    CHECK(s.cores[4].dbg_wakes == 0u && s.cores[4].dbg_timeouts == 1u && s.cores[4].in_flight == 1u);
+    CHECK(s.kicks[4] == 10u);
+
+    // The longest wait is kept per core across rendezvous.
+    sim_init(&s, 0x08u, 3000u);
+    s.cores[3].dbg_wait_most = 9000u;
+    ops = sim_ops(&s);
+    CHECK(armcpu_psci_debug_wake(s.cores, 8u, 0u, 20000u, 2000u, &ops) == 0u);
+    CHECK(s.cores[3].dbg_wait_most == 9000u);
+}
+
+// XNU's DebuggerXCallEnter (osfmk/arm/model_dep.c): signal every other core, then open the ack window (debug_ack_timeout,
+// 240000 ticks = 12.5 ms at 19.2 MHz) and wait for every signalled core to take its IPI. A core in WFI takes it at once; a core in
+// a PSCI power-down only after it is back. Returns the cores that had not answered when the window closed.
+static uint32_t xnu_rendezvous(struct sim *s, uint32_t self, int fixed)
+{
+    struct armcpu_psci_wake_ops ops = sim_ops(s);
+    for (uint32_t c = 0; c < 8u; ++c) {
+        if (c == self) continue;
+        if (fixed) (void)armcpu_psci_debug_wake(s->cores, 8u, self, 20000u, 2000u, &ops);
+        sim_kick(s, c);
+    }
+    const uint64_t start = s->now;
+    for (;;) {
+        const uint32_t pending = armcpu_psci_down_mask(s->cores, 8u, self);
+        if (pending == 0u) return 0u;
+        if (sim_now(s) - start >= 12500u) return armcpu_psci_down_mask(s->cores, 8u, self);
+    }
+}
+
+static void test_rendezvous_with_parked_cores(void)
+{
+    struct sim s;
+    // The 2026-12-13 reset: CPU 3..7 parked in power-down (mode 4, panel off) and slower to come back than the ack window;
+    // "Debugger synch pending on cpu 3..7" without the wake, every core answers with it.
+    sim_init(&s, 0xf8u, 15000u);
+    CHECK(xnu_rendezvous(&s, 1u, 0) == 0xf8u);
+    sim_init(&s, 0xf8u, 15000u);
+    CHECK(xnu_rendezvous(&s, 1u, 1) == 0u);
+    // Only the first signal of the rendezvous waits; the remaining ones find nothing powered down.
+    for (uint32_t c = 3u; c < 8u; ++c) CHECK(s.cores[c].dbg_wakes == 1u);
+    // A wake that is lost once is still made up inside the wait.
+    sim_init(&s, 0xf8u, 4000u);
+    s.lost[5] = 1u;
+    CHECK(xnu_rendezvous(&s, 0u, 1) == 0u);
+    // Cores in WFI were never a problem and are never kicked by the wake.
+    sim_init(&s, 0u, 15000u);
+    CHECK(xnu_rendezvous(&s, 0u, 0) == 0u);
+}
+
 int main(void)
 {
     test_gates_and_modes();
     test_parked_mode();
     test_residency_predictor();
     test_accounting_and_auto_disarm();
+    test_debugger_sync_gate();
+    test_down_mask();
+    test_debug_wake();
+    test_rendezvous_with_parked_cores();
     printf("armcpu_psci_idle_host: %u checks PASS\n", g_checks);
     return 0;
 }

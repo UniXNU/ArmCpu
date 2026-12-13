@@ -12,8 +12,9 @@ IRQ dispatch reads the interrupt's route mask and visits only its handlers.
 
 Cross-core signals are GIC SGI 0, or with `armcpu-spi-ipi=1` software-pended
 SPIs 1008 to 1015 (one per logical core). A deferred signal goes out at once
-and a cancel takes nothing back. Idle is the kernel's WFI; no PSCI
-CPU_SUSPEND state is entered. `armcpu-edge=1` calls `ml_cpu_init_completed`
+and a cancel takes nothing back. Idle is the kernel's WFI unless
+`armcpu-psci-idle` selects a PSCI CPU_SUSPEND power-down mode
+(`ArmCpuPsciIdle.h`). `armcpu-edge=1` calls `ml_cpu_init_completed`
 after the last core started, which lets the Edge scheduler build its cluster
 matrix; `armcpu_cpu_init_completed` reports it.
 
@@ -42,6 +43,16 @@ gate latency (default 0: none). The kernel then spins through a delay shorter
 than N instead of blocking the thread on a timer, sets an idle core's timer N
 ahead of the deadline, and keeps a core out of WFI for a deadline closer than
 N. Row 0 shows the value.
+
+A core in a PSCI power-down still counts as running to the kernel. The
+kernel's debugger rendezvous (every stackshot and panic) sends each running
+core an IPI and then waits 240000 counter ticks (12.5 ms at 19.2 MHz) for all
+of them; a core coming back from a long power-down can take longer. While a
+rendezvous is open no core powers down, and before its IPIs go out the sending
+core wakes every powered-down core and waits up to 20 ms for them, sending the
+wake again every 2 ms. The `[cpu psci]` row ends with `dbg wake= to= skip=
+most_us=`: cores woken this way, cores not back within 20 ms, idle periods kept
+out of a power-down, and the longest wait in microseconds.
 
 Counter sampling orders `ISB` before reading `CNTVCT_EL0`. GIC control, SGI and EOI sequences retain their synchronization barriers. Multi-instruction inline assembly uses newline separators.
 
