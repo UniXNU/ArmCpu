@@ -152,6 +152,42 @@ static void layout_sizes(void)
     CHECK(sizeof(struct armcpu_sleep_board) == ARMCPU_SLEEP_BOARD_SIZE);
 }
 
+// Deep platform sleep (platform-sleep-psci): off unless configured, needs the reset entry, and a board tick must be suspended first
+// (after a power-down every timer wake would be a full system wake).
+static void deep_state_gates(void)
+{
+    CHECK(armcpu_sleep_deep_state(0, 0x8c4b94000ull, 0, 0) == 0);
+    CHECK(armcpu_sleep_deep_state(0x41000044u, 0, 0, 0) == 0);
+    CHECK(armcpu_sleep_deep_state(0x41000044u, 0x8c4b94000ull, 1, 0) == 0);
+    CHECK(armcpu_sleep_deep_state(0x41000044u, 0x8c4b94000ull, 1, 1) == 0x41000044u);
+    CHECK(armcpu_sleep_deep_state(0x41000044u, 0x8c4b94000ull, 0, 0) == 0x41000044u);
+}
+
+// CPU_SUSPEND back inline: 0 (a pending interrupt, or a shallower state the firmware chose) keeps trying; an error (NOT_SUPPORTED -1,
+// INVALID_PARAMETERS -2, DENIED -3) falls back to WFI for the rest of the sleep.
+static void deep_after_inline(void)
+{
+    CHECK(armcpu_sleep_deep_after_inline(0x41000044u, 0) == 0x41000044u);
+    CHECK(armcpu_sleep_deep_after_inline(0x41000044u, 1) == 0x41000044u);
+    CHECK(armcpu_sleep_deep_after_inline(0x41000044u, -1) == 0);
+    CHECK(armcpu_sleep_deep_after_inline(0x41000044u, -2) == 0);
+    CHECK(armcpu_sleep_deep_after_inline(0x41000044u, -3) == 0);
+    CHECK(armcpu_sleep_deep_after_inline(0, 0) == 0);
+}
+
+// The wake source after a power-down, read from the distributor's pending bits: the lowest kept line, 1023 for none (a timer wake).
+static void deep_wake_source(void)
+{
+    uint32_t pending[ARMCPU_SLEEP_SPI_WORDS] = {0}, keep[ARMCPU_SLEEP_SPI_WORDS] = {0};
+    keep[513 / 32] = 1u << (513 % 32);
+    keep[240 / 32] |= 1u << (240 % 32);
+    CHECK(armcpu_sleep_pending_source(pending, keep) == ARMCPU_SLEEP_SPURIOUS);
+    pending[513 / 32] = 1u << (513 % 32);
+    CHECK(armcpu_sleep_pending_source(pending, keep) == 513);
+    CHECK(ARMCPU_SLEEP_DEEP_SLOTS == 8u && ArmcpuDeepSlotCount == ARMCPU_SLEEP_DEEP_SLOTS);
+    CHECK(ArmcpuWakePowerdown == 4);
+}
+
 int main(void)
 {
     keep_only_enabled_wake_spis();
@@ -173,6 +209,9 @@ int main(void)
     storm_resets_on_other_intid();
     storm_resets_after_gap();
     layout_sizes();
+    deep_state_gates();
+    deep_after_inline();
+    deep_wake_source();
     printf("checks %u\n", checks);
     return 0;
 }
