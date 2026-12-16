@@ -73,6 +73,9 @@ extern "C" volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
 extern "C" bool sheng_sched_has_active_gpu_render (void) __attribute__((weak_import));
 extern "C" void ml_arm_sleep (void) __attribute__ ((noreturn));
 extern "C" boolean_t ml_is_quiescing (void);
+// osfmk/arm/model_dep.c: nonzero while a debugger rendezvous (DebuggerXCallEnter, every stackshot and panic) is open; set before
+// its IPIs go out, cleared by DebuggerXCallReturn.
+extern "C" unsigned int mp_kdp_trap;
 
 #define ARMCPU_SMP_SLOTS 8
 
@@ -1090,6 +1093,53 @@ extern "C" int armcpu_spi_park_to_boot (int park)
   return 0;
 }
 
+static bool debuggerRendezvous (void)
+{
+  return __atomic_load_n (&mp_kdp_trap, __ATOMIC_ACQUIRE) != 0;
+}
+
+static uint64_t psciDebugNow (void *)
+{
+  return counter ();
+}
+
+// The wake for a core in a power-down: its IPI, as signalCPU sends it, with nothing set in the kernel's signal mask for it, so its
+// handler finds nothing to do (or the debugger signal the kernel has set meanwhile).
+static void psciDebugKick (void *, uint32_t cpu)
+{
+  __atomic_fetch_add (&armcpu_ipi_sent, 1, __ATOMIC_RELAXED);
+  if (gSpiIpi) {
+    spiIpiSend (gDist, cpu & 7);
+    return;
+  }
+  const ml_topology_info_t *topology = ml_get_topology_info ();
+  for (unsigned i = 0; i < topology->num_cpus; ++i) {
+    const uint64_t aff = topology->cpus[i].phys_id;
+    if (ml_get_cpu_number (static_cast<uint32_t> (aff)) != static_cast<int> (cpu & 7)) { continue; }
+    const uint64_t sgi = ((aff & 0xff00000000ULL) << 16) | ((aff & 0xff0000) << 16) | ((aff & 0xff00) << 8) | (1ULL << (aff & 0xff));
+    __asm__ volatile ("dsb ishst\n\tmsr icc_sgi1r_el1, %0\n\tisb" :: "r" (sgi) : "memory");
+    return;
+  }
+}
+
+// XNU's debugger rendezvous opens its ack window (debug_ack_timeout) only after its last IPI. Before an IPI goes out during one,
+// every core in a PSCI power-down is woken and waited for (ArmCpuPsciIdle.h armcpu_psci_debug_wake), so the window starts with
+// them running; psciIdleEnter keeps them out of a power-down until the rendezvous ends. Runs on the sending core, interrupts masked.
+static void psciDebugWake (uint32_t self)
+{
+  if (gPsciCore == nullptr || gCounterHz == 0 || !debuggerRendezvous ()) { return; }
+  // Pairs with the barrier between setting in_flight and reading mp_kdp_trap in psciIdleEnter: either that core sees the
+  // rendezvous and stays out of the power-down, or this one sees in_flight.
+  __asm__ volatile ("dsb sy" ::: "memory");
+  armcpu_psci_wake_ops ops;
+  ops.now = psciDebugNow;
+  ops.kick = psciDebugKick;
+  ops.ctx = nullptr;
+  (void)armcpu_psci_debug_wake (gPsciCore, ARMCPU_SMP_SLOTS, self & 7,
+                                gCounterHz * ARMCPU_PSCI_DEBUG_WAKE_LIMIT_US / 1000000ULL,
+                                gCounterHz * ARMCPU_PSCI_DEBUG_REKICK_US / 1000000ULL, &ops);
+}
+
 boolean_t ArmCpu::psciIdleEnter (cpu_id_t cpu, boolean_t noLocalTimer, boolean_t (*migrateLocalTimers) (void))
 {
   ArmCpu *self = static_cast<ArmCpu *> (cpu);
@@ -1103,9 +1153,14 @@ boolean_t ArmCpu::psciIdleEnter (cpu_id_t cpu, boolean_t noLocalTimer, boolean_t
   const bool panelOff = (&native_legacy_panel_off != nullptr && __atomic_load_n (&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0);
   const bool activeGpu = (&sheng_sched_has_active_gpu_render != nullptr && sheng_sched_has_active_gpu_render ());
   const uint32_t parkedMask = __atomic_load_n (&gPsciParkedMask, __ATOMIC_ACQUIRE);
+  const bool debugSync = debuggerRendezvous ();
 
-  if (!armcpu_psci_should_enter_ex (&pc, mode, id, self->secondary ? 1 : 0, ready ? 1 : 0, sleeping ? 1 : 0,
-                                    panelOff ? 1 : 0, activeGpu ? 1 : 0, parkedMask)) {
+  if (!armcpu_psci_should_enter_v3 (&pc, mode, id, self->secondary ? 1 : 0, ready ? 1 : 0, sleeping ? 1 : 0,
+                                    panelOff ? 1 : 0, activeGpu ? 1 : 0, parkedMask, debugSync ? 1 : 0)) {
+    if (debugSync) {
+      if (mode != ARMCPU_PSCI_MODE_OFF && self->secondary) { pc.dbg_skips = pc.dbg_skips + 1; }
+      return FALSE;
+    }
     const bool eligibleCore = self->secondary &&
         (mode != ARMCPU_PSCI_MODE_CANARY || id == ARMCPU_PSCI_CANARY_CPU) &&
         (mode != ARMCPU_PSCI_MODE_PARKED || (parkedMask & (1U << id)) != 0);
@@ -1124,9 +1179,14 @@ boolean_t ArmCpu::psciIdleEnter (cpu_id_t cpu, boolean_t noLocalTimer, boolean_t
     pc.migrated = pc.migrated + 1;
   }
 
-  pc.attempts = pc.attempts + 1;
   pc.in_flight = 1;
   __asm__ volatile ("dsb sy" ::: "memory");
+  // A rendezvous opened since the check above, and its sender may be waiting for in_flight to clear (psciDebugWake): stay in WFI.
+  if (debuggerRendezvous ()) {
+    armcpu_psci_note_debug_skip (&pc);
+    return FALSE;
+  }
+  pc.attempts = pc.attempts + 1;
   const int64_t rc = psciCall (gPsciIdleHvc, ARMCPU_PSCI_FN_CPU_SUSPEND, ARMCPU_PSCI_STATE_POWERDOWN, gPsciResetEntry, 0);
   // Reached only if firmware returned inline (pending wake IRQ, downgraded standby, or error).
   armcpu_psci_note_inline (&pc, static_cast<int32_t> (rc));
@@ -1243,6 +1303,8 @@ void ArmCpu::signalCPU (IOCPU *target)
   if (peer == nullptr || (peer->signalTarget () & 0xff) >= 16) {
     panic ("ArmCpu: unsupported CPU signal target");
   }
+  // During a debugger rendezvous the cores in a PSCI power-down are brought back before the IPI goes out.
+  if (gPsciIdleInstalled) { psciDebugWake (logicalId & 7); }
   uint64_t aff = peer->signalTarget ();
   uint64_t sgi = ((aff & 0xff00000000ULL) << 16) | ((aff & 0xff0000) << 16) |
                  ((aff & 0xff00) << 8) | (1ULL << (aff & 0xff));
@@ -1781,9 +1843,15 @@ extern "C" unsigned armcpu_stats_row (unsigned index, char *row, unsigned size)
   if (index == 1) {
     uint64_t att = 0, pd = 0, inl = 0, err = 0, mig = 0, skt = 0, sks = 0, gicr = 0;
     uint64_t pdCpu[ARMCPU_SMP_SLOTS] = {};
+    uint64_t dbgWakes = 0, dbgTimeouts = 0, dbgSkips = 0, dbgMost = 0;
     int32_t lastErr = 0;
     if (gPsciCore != nullptr) {
       for (unsigned c = 0; c < ARMCPU_SMP_SLOTS; c++) {
+        dbgWakes += __atomic_load_n (&gPsciCore[c].dbg_wakes, __ATOMIC_RELAXED);
+        dbgTimeouts += __atomic_load_n (&gPsciCore[c].dbg_timeouts, __ATOMIC_RELAXED);
+        dbgSkips += gPsciCore[c].dbg_skips;
+        const uint64_t most = __atomic_load_n (&gPsciCore[c].dbg_wait_most, __ATOMIC_RELAXED);
+        if (most > dbgMost) { dbgMost = most; }
         att += gPsciCore[c].attempts;
         pd += gPsciCore[c].powerdowns;
         pdCpu[c] = gPsciCore[c].powerdowns;
@@ -1797,7 +1865,8 @@ extern "C" unsigned armcpu_stats_row (unsigned index, char *row, unsigned size)
       }
     }
     snprintf (row, size,
-              "[cpu psci] mode=%u ready=%u park=0x%x entry=0x%llx att=%llu pd=%llu inl=%llu err=%llu last=%d mig=%llu skt=%llu sks=%llu gicr=%llu | pd_cpu=%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu",
+              "[cpu psci] mode=%u ready=%u park=0x%x entry=0x%llx att=%llu pd=%llu inl=%llu err=%llu last=%d mig=%llu skt=%llu sks=%llu gicr=%llu | pd_cpu=%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu"
+              " | dbg wake=%llu to=%llu skip=%llu most_us=%llu",
               __atomic_load_n (&gPsciIdleMode, __ATOMIC_RELAXED),
               __atomic_load_n (&gPsciIdleReady, __ATOMIC_RELAXED),
               __atomic_load_n (&gPsciParkedMask, __ATOMIC_RELAXED),
@@ -1809,7 +1878,10 @@ extern "C" unsigned armcpu_stats_row (unsigned index, char *row, unsigned size)
               static_cast<unsigned long long> (pdCpu[0]), static_cast<unsigned long long> (pdCpu[1]),
               static_cast<unsigned long long> (pdCpu[2]), static_cast<unsigned long long> (pdCpu[3]),
               static_cast<unsigned long long> (pdCpu[4]), static_cast<unsigned long long> (pdCpu[5]),
-              static_cast<unsigned long long> (pdCpu[6]), static_cast<unsigned long long> (pdCpu[7]));
+              static_cast<unsigned long long> (pdCpu[6]), static_cast<unsigned long long> (pdCpu[7]),
+              static_cast<unsigned long long> (dbgWakes), static_cast<unsigned long long> (dbgTimeouts),
+              static_cast<unsigned long long> (dbgSkips),
+              static_cast<unsigned long long> (gCounterHz != 0 ? dbgMost * 1000000ULL / gCounterHz : 0));
     return static_cast<unsigned> (strnlen (row, size));
   }
   if (!gStats) { return 0; }
