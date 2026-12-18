@@ -173,18 +173,18 @@ static void test_accounting_and_auto_disarm(void)
 // tick. A core in a power-down (in_flight) comes back latency[c] ticks after the first kick it does not drop (lost[c] kicks are
 // dropped first, as a wake that never arrives would be).
 struct sim {
-    struct armcpu_psci_core cores[8];
+    struct armcpu_psci_core cores[ARMCPU_PSCI_MAX_SLOTS];
     uint64_t now;
-    uint64_t latency[8];
-    uint32_t lost[8];
-    uint64_t wake_at[8];
-    uint32_t kicks[8];
+    uint64_t latency[ARMCPU_PSCI_MAX_SLOTS];
+    uint32_t lost[ARMCPU_PSCI_MAX_SLOTS];
+    uint64_t wake_at[ARMCPU_PSCI_MAX_SLOTS];
+    uint32_t kicks[ARMCPU_PSCI_MAX_SLOTS];
 };
 
 static void sim_init(struct sim *s, uint32_t down_mask, uint64_t latency)
 {
     memset(s, 0, sizeof *s);
-    for (uint32_t c = 0; c < 8u; ++c) {
+    for (uint32_t c = 0; c < ARMCPU_PSCI_MAX_SLOTS; ++c) {
         s->latency[c] = latency;
         if ((down_mask & (1u << c)) != 0u) s->cores[c].in_flight = 1u;
     }
@@ -193,7 +193,7 @@ static void sim_init(struct sim *s, uint32_t down_mask, uint64_t latency)
 static void sim_run_to(struct sim *s, uint64_t t)
 {
     s->now = t;
-    for (uint32_t c = 0; c < 8u; ++c) {
+    for (uint32_t c = 0; c < ARMCPU_PSCI_MAX_SLOTS; ++c) {
         if (s->wake_at[c] != 0u && s->wake_at[c] <= t) {
             s->wake_at[c] = 0u;
             armcpu_psci_note_resume(&s->cores[c]);
@@ -211,13 +211,14 @@ static uint64_t sim_now(void *ctx)
 static void sim_kick(void *ctx, uint32_t cpu)
 {
     struct sim *s = (struct sim *)ctx;
-    s->kicks[cpu & 7u] = s->kicks[cpu & 7u] + 1u;
-    if (s->lost[cpu & 7u] != 0u) {
-        s->lost[cpu & 7u] = s->lost[cpu & 7u] - 1u;
+    const uint32_t slot = cpu & (ARMCPU_PSCI_MAX_SLOTS - 1u);
+    s->kicks[slot] = s->kicks[slot] + 1u;
+    if (s->lost[slot] != 0u) {
+        s->lost[slot] = s->lost[slot] - 1u;
         return;
     }
-    if (s->cores[cpu & 7u].in_flight != 0u && s->wake_at[cpu & 7u] == 0u) {
-        s->wake_at[cpu & 7u] = s->now + s->latency[cpu & 7u];
+    if (s->cores[slot].in_flight != 0u && s->wake_at[slot] == 0u) {
+        s->wake_at[slot] = s->now + s->latency[slot];
     }
 }
 
@@ -373,6 +374,35 @@ static void test_rendezvous_with_parked_cores(void)
     for (uint32_t c = 3u; c < 8u; ++c) CHECK(s.cores[c].dbg_wakes == 1u && s.cores[c].dbg_timeouts == 0u);
 }
 
+static void test_16cpu_slots(void)
+{
+    struct armcpu_psci_core c;
+    memset(&c, 0, sizeof c);
+
+    // High cores (8..15) use their own bits in parked_mask, not aliased onto 0..7.
+    const uint32_t high_mask = 0x0f00u; // CPUs 8..11 (e.g. 12-core third cluster)
+    for (uint32_t cpu = 0; cpu < ARMCPU_PSCI_MAX_SLOTS; ++cpu) {
+        const int expect = (cpu >= 8u && cpu <= 11u) ? 1 : 0;
+        CHECK(armcpu_psci_should_enter_ex(&c, ARMCPU_PSCI_MODE_PARKED, cpu, cpu != 0u, 1, 0, 1, 0, high_mask) == expect);
+    }
+    CHECK(armcpu_psci_should_enter_ex(&c, ARMCPU_PSCI_MODE_PARKED, 16u, 1, 1, 0, 1, 0, 0xffffu) == 0);
+
+    struct sim s;
+    sim_init(&s, 0x8f00u, 5000u); // CPUs 8..11 and 15 down
+    CHECK(armcpu_psci_down_mask(s.cores, ARMCPU_PSCI_MAX_SLOTS, 0u) == 0x8f00u);
+    CHECK(armcpu_psci_down_mask(s.cores, ARMCPU_PSCI_MAX_SLOTS, 15u) == 0x0f00u);
+
+    struct armcpu_psci_wake_ops ops = sim_ops(&s);
+    CHECK(armcpu_psci_debug_wake(s.cores, ARMCPU_PSCI_MAX_SLOTS, 0u, 20000u, 2000u, &ops) == 0u);
+    for (uint32_t cpu = 0; cpu < ARMCPU_PSCI_MAX_SLOTS; ++cpu) {
+        const int was_down = ((0x8f00u & (1u << cpu)) != 0u);
+        CHECK(s.cores[cpu].in_flight == 0u);
+        CHECK(s.cores[cpu].dbg_wakes == (was_down ? 1u : 0u));
+        CHECK(s.cores[cpu].dbg_timeouts == 0u);
+        CHECK(s.kicks[cpu] == (was_down ? 3u : 0u));
+    }
+}
+
 int main(void)
 {
     test_gates_and_modes();
@@ -383,6 +413,7 @@ int main(void)
     test_down_mask();
     test_debug_wake();
     test_rendezvous_with_parked_cores();
+    test_16cpu_slots();
     printf("armcpu_psci_idle_host: %u checks PASS\n", g_checks);
     return 0;
 }

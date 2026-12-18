@@ -12,7 +12,7 @@
 
 // armcpu-psci-idle modes:
 //   0 = off (plain WFI)
-//   1 = panel_off=1 only, secondary cores (CPU 1..7)
+//   1 = panel_off=1 only, secondary cores (CPU 1..15)
 //   2 = panel_off=1 + bright-screen adaptive idle (>= 8 ms residency streak, suppressed during active GPU render)
 //   3 = canary: panel_off=1 only, single E-core (CPU 2, zero peripheral SPIs routed)
 //   4 = parked: panel_off=1 only, secondary cores whose bit is set in parked_mask
@@ -23,6 +23,7 @@
 #define ARMCPU_PSCI_MODE_PARKED    4u
 #define ARMCPU_PSCI_MODE_MAX       ARMCPU_PSCI_MODE_PARKED
 #define ARMCPU_PSCI_CANARY_CPU     2u
+#define ARMCPU_PSCI_MAX_SLOTS      16u
 
 // Safety and residency thresholds matching SM8550 DT min-residency-us (6700..8136 us).
 #define ARMCPU_PSCI_BRIGHT_MIN_US     8000u
@@ -95,7 +96,7 @@ static inline int armcpu_psci_should_enter_ex(
         return 0;
     }
     if (mode == ARMCPU_PSCI_MODE_PARKED) {
-        if (!panel_off || ((parked_mask & (1u << (cpu_id & 7u))) == 0u)) {
+        if (!panel_off || cpu_id >= ARMCPU_PSCI_MAX_SLOTS || ((parked_mask & (1u << cpu_id)) == 0u)) {
             return 0;
         }
         return c->short_streak < ARMCPU_PSCI_PANEL_OFF_BACKOFF ? 1 : 0;
@@ -180,12 +181,12 @@ static inline void armcpu_psci_note_debug_skip(struct armcpu_psci_core *c)
     c->dbg_skips = c->dbg_skips + 1u;
 }
 
-// Cores other than self in or entering a power-down (slots up to 8).
+// Cores other than self in or entering a power-down (slots up to ARMCPU_PSCI_MAX_SLOTS).
 static inline uint32_t armcpu_psci_down_mask(const struct armcpu_psci_core *cores, uint32_t slots, uint32_t self)
 {
     uint32_t mask = 0u;
-    if (slots > 8u) {
-        slots = 8u;
+    if (slots > ARMCPU_PSCI_MAX_SLOTS) {
+        slots = ARMCPU_PSCI_MAX_SLOTS;
     }
     for (uint32_t c = 0u; c < slots; ++c) {
         if (c != self && __atomic_load_n(&cores[c].in_flight, __ATOMIC_ACQUIRE) != 0u) {
@@ -218,13 +219,16 @@ static inline void armcpu_psci_note_debug_wait(struct armcpu_psci_core *c, uint6
 static inline uint32_t armcpu_psci_debug_wake(struct armcpu_psci_core *cores, uint32_t slots, uint32_t self,
                                               uint64_t limit, uint64_t rekick, const struct armcpu_psci_wake_ops *ops)
 {
+    if (slots > ARMCPU_PSCI_MAX_SLOTS) {
+        slots = ARMCPU_PSCI_MAX_SLOTS;
+    }
     uint32_t down = armcpu_psci_down_mask(cores, slots, self);
     if (down == 0u) {
         return 0u;
     }
     const uint64_t start = ops->now(ops->ctx);
     uint64_t kicked = start;
-    for (uint32_t c = 0u; c < 8u; ++c) {
+    for (uint32_t c = 0u; c < slots; ++c) {
         if ((down & (1u << c)) != 0u) {
             ops->kick(ops->ctx, c);
         }
@@ -232,7 +236,7 @@ static inline uint32_t armcpu_psci_debug_wake(struct armcpu_psci_core *cores, ui
     for (;;) {
         const uint64_t t = ops->now(ops->ctx);
         const uint32_t back = down & ~armcpu_psci_down_mask(cores, slots, self);
-        for (uint32_t c = 0u; c < 8u; ++c) {
+        for (uint32_t c = 0u; c < slots; ++c) {
             if ((back & (1u << c)) != 0u) {
                 armcpu_psci_note_debug_wait(&cores[c], t - start);
             }
@@ -242,7 +246,7 @@ static inline uint32_t armcpu_psci_debug_wake(struct armcpu_psci_core *cores, ui
             return 0u;
         }
         if (t - start >= limit) {
-            for (uint32_t c = 0u; c < 8u; ++c) {
+            for (uint32_t c = 0u; c < slots; ++c) {
                 if ((down & (1u << c)) != 0u) {
                     __atomic_fetch_add(&cores[c].dbg_timeouts, 1u, __ATOMIC_RELAXED);
                 }
@@ -250,7 +254,7 @@ static inline uint32_t armcpu_psci_debug_wake(struct armcpu_psci_core *cores, ui
             return down;
         }
         if (t - kicked >= rekick) {
-            for (uint32_t c = 0u; c < 8u; ++c) {
+            for (uint32_t c = 0u; c < slots; ++c) {
                 if ((down & (1u << c)) != 0u) {
                     ops->kick(ops->ctx, c);
                 }

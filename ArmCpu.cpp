@@ -24,6 +24,10 @@ extern "C" void thread_deallocate (thread_t);
 extern "C" thread_t current_thread (void);
 extern "C" kern_return_t thread_terminate (thread_t);
 
+#define ARMCPU_SMP_SLOTS 16
+#define ARMCPU_SMP_SLOT_MASK (ARMCPU_SMP_SLOTS - 1U)
+#define ARMCPU_SMP_ALL_MASK ((1U << ARMCPU_SMP_SLOTS) - 1U)
+
 extern "C" {
 volatile uint32_t armcpu_registered = 0;
 volatile uint32_t armcpu_gic_ready = 0;
@@ -34,8 +38,8 @@ volatile uint64_t armcpu_ipi_selftest_sent = 0;
 // Boot core's own GIC registers read back once after enabling (own frame, the same one just written): 0 IGROUPR0, 1 ISENABLER0, 2 GICD_CTLR,
 // 3 GICD_TYPER, 4 IGRPMODR0, 5 ICC_PMR_EL1, 6 ICC_IGRPEN1_EL1, 7 ICC_SRE_EL1.
 volatile uint32_t armcpu_gic_boot[8];
-volatile uint32_t armcpu_core_timer[8], armcpu_core_sgi[8];   // per logical core: architectural timer interrupts and SGI 0 taken
-static bool gSpiIpi = false;                // boot-arg armcpu-spi-ipi=1: IPIs are software-pended SPIs 1008+core routed to that core (ICC_SGI1R_EL1 generates nothing on this board)
+volatile uint32_t armcpu_core_timer[ARMCPU_SMP_SLOTS], armcpu_core_sgi[ARMCPU_SMP_SLOTS];   // per logical core: architectural timer interrupts and SGI 0 taken
+static bool gSpiIpi = false;                // boot-arg armcpu-spi-ipi=1: IPIs are software-pended SPIs 1004+core routed to that core (ICC_SGI1R_EL1 generates nothing on this board)
 static bool gSelfIpi = false;               // boot-arg armcpu-self-ipi=1: every core sends itself SGI 0 from initCPU
 volatile uint32_t armcpu_irq_phase = 0,armcpu_irq_id = 1023;
 // IRQ drains (ArmCpu::interrupt takes interrupts until none is pending) that took more than 128, and the most one took. A burst
@@ -47,10 +51,10 @@ volatile uint32_t armcpu_quiesce_calls = 0,armcpu_halt_calls = 0;
 // Secondary-CPU bring-up evidence (smp=1). Step values: 1 nub started, 2 registered, 3 start thread running,
 // 4 PSCI CPU_ON issued, 5 entered initCPU on the new core, 6 GIC redistributor ready, 7 running.
 volatile uint32_t armcpu_smp_requested = 0, armcpu_smp_running = 0, armcpu_smp_conduit = 0;
-volatile uint32_t armcpu_smp_step[8], armcpu_smp_mpidr[8], armcpu_smp_seen_mpidr[8], armcpu_smp_fail[8], armcpu_boot_mpidr = 0;
+volatile uint32_t armcpu_smp_step[ARMCPU_SMP_SLOTS], armcpu_smp_mpidr[ARMCPU_SMP_SLOTS], armcpu_smp_seen_mpidr[ARMCPU_SMP_SLOTS], armcpu_smp_fail[ARMCPU_SMP_SLOTS], armcpu_boot_mpidr = 0;
 // System registers seen on each secondary core at initCPU entry: CurrentEL, SCTLR_EL1, TCR_EL1, MAIR_EL1 (low words), MIDR_EL1.
-volatile uint32_t armcpu_smp_sys[8][5], armcpu_boot_sys[5];
-volatile int32_t armcpu_smp_psci_rc[8];
+volatile uint32_t armcpu_smp_sys[ARMCPU_SMP_SLOTS][5], armcpu_boot_sys[5];
+volatile int32_t armcpu_smp_psci_rc[ARMCPU_SMP_SLOTS];
 // 1 once the scheduler was told that every core is registered and started (ml_cpu_init_completed, boot-arg armcpu-edge=1). Until then
 // it keeps its start-up state: no thread moves between the clusters.
 volatile uint32_t armcpu_cpu_init_completed = 0;
@@ -78,7 +82,8 @@ extern "C" boolean_t ml_is_quiescing (void);
 // its IPIs go out, cleared by DebuggerXCallReturn.
 extern "C" unsigned int mp_kdp_trap;
 
-#define ARMCPU_SMP_SLOTS 8
+static_assert ((ARMCPU_SMP_SLOTS & (ARMCPU_SMP_SLOTS - 1)) == 0 && ARMCPU_SMP_SLOTS <= 32,
+               "ARMCPU_SMP_SLOTS must be a power of two <= 32");
 
 // Wake and idle statistics of one logical core, on cache lines of its own: the core writes them on every interrupt and every IPI it
 // sends. The counts are always kept. The times need boot-arg diag=1: the kernel then calls idleNotify around every WFI and each IPI
@@ -199,7 +204,9 @@ OSDefineMetaClassAndStructors (ArmCpu, IOCPU)
 // Redistributor ISENABLER0: the kernel's SGI 0 and virtual timer PPI 27.
 static const uint32_t kSgiPpiEnable = 1U | (1U << 27);
 
-static const uint32_t kIpiSpiBase = 1008;   // INTIDs 1008..1015 stand for 'IPI to logical core 0..7'
+static const uint32_t kIpiSpiBase = 1004;   // INTIDs 1004..1019 stand for 'IPI to logical core 0..15'
+static_assert (kIpiSpiBase + ARMCPU_SMP_SLOTS <= 1020 && (kIpiSpiBase / 32) == ((kIpiSpiBase + ARMCPU_SMP_SLOTS - 1) / 32),
+               "SPI IPI range must stay within one GICD word and below special INTID 1020");
 
 // Device registers. The hypervisor traps and emulates the GIC, and it can decode only a single load or store of one register without
 // writeback; any other form (a post-indexed load the compiler picks for a loop over a register file, a pair) comes back as a
@@ -391,7 +398,7 @@ static bool gRemoteGic = false; // smp-gic=1: the boot CPU prepares a new core's
 // Group 1 non-secure, priority 0xa0, the given trigger and routed to the boot CPU during early boot (GICD_IROUTER, affinity
 // routing is on), then enabled. Once SMP bring-up completes, retargetSpisAfterSmp() spreads SPIs round-robin across online
 // P-cores (excluding the highest-numbered P-core when >= 2 exist, keeping SM8550 cpu7 Cortex-X3 clean for WindowServer),
-// unless overridden by boot-arg `armcpu-spi-cpu=0` (kill-switch: keep CPU0) or `armcpu-spi-cpu=<1..7>` (pin to one CPU).
+// unless overridden by boot-arg `armcpu-spi-cpu=0` (kill-switch: keep CPU0) or `armcpu-spi-cpu=<1..15>` (pin to one CPU).
 // During platform sleep, sleepBootWait() routes SPIs back to the boot core so wake sources fire while secondary cores are off,
 // and secondary wake restores their P-core routes once all cores return.
 // The handler runs in the primary interrupt context, before the EOI, and must clear a level source.
@@ -407,7 +414,7 @@ static uint64_t gCoreAffinity[ARMCPU_SMP_SLOTS];
 static uint8_t gCoreClusterType[ARMCPU_SMP_SLOTS];
 static volatile uint32_t gCoreOnlineMask = 0;
 static uint32_t gExpectedOnlineMask = 0;
-static int32_t gSpiCpuArg = -1;            // -1: auto P-core RR (excl. prime); 0: keep CPU0; 1..7: pin logical CPU
+static int32_t gSpiCpuArg = -1;            // -1: auto P-core RR (excl. prime); 0: keep CPU0; 1..15: pin logical CPU
 static volatile uint32_t gSmpSpiReady = 0;
 static volatile uint32_t gSpiSleepPendingRestore = 0;
 static uint32_t gSpiRrCursor = 0;
@@ -422,7 +429,7 @@ static uint64_t spiSelectAffinity (uint32_t rrIndex, uint32_t *targetMaskOut)
 {
   const uint32_t online = __atomic_load_n (&gCoreOnlineMask, __ATOMIC_ACQUIRE);
   if (gSpiCpuArg == 0 || __atomic_load_n (&gSmpSpiReady, __ATOMIC_ACQUIRE) == 0) {
-    if (targetMaskOut != nullptr) { *targetMaskOut = 1U << (gBootLogicalId & 7); }
+    if (targetMaskOut != nullptr) { *targetMaskOut = 1U << (gBootLogicalId & ARMCPU_SMP_SLOT_MASK); }
     return gBootAffinity;
   }
   if (gSpiCpuArg > 0 && gSpiCpuArg < ARMCPU_SMP_SLOTS) {
@@ -431,7 +438,7 @@ static uint64_t spiSelectAffinity (uint32_t rrIndex, uint32_t *targetMaskOut)
       if (targetMaskOut != nullptr) { *targetMaskOut = 1U << c; }
       return gCoreAffinity[c];
     }
-    if (targetMaskOut != nullptr) { *targetMaskOut = 1U << (gBootLogicalId & 7); }
+    if (targetMaskOut != nullptr) { *targetMaskOut = 1U << (gBootLogicalId & ARMCPU_SMP_SLOT_MASK); }
     return gBootAffinity;
   }
   // Auto mode: collect online non-boot P-cores; when >= 2 exist, drop the highest-numbered P-core (Prime core, e.g. X3).
@@ -445,7 +452,7 @@ static uint64_t spiSelectAffinity (uint32_t rrIndex, uint32_t *targetMaskOut)
   }
   if (count >= 2) { --count; }
   if (count == 0) {
-    if (targetMaskOut != nullptr) { *targetMaskOut = 1U << (gBootLogicalId & 7); }
+    if (targetMaskOut != nullptr) { *targetMaskOut = 1U << (gBootLogicalId & ARMCPU_SMP_SLOT_MASK); }
     return gBootAffinity;
   }
   if (targetMaskOut != nullptr) {
@@ -762,10 +769,10 @@ bool ArmCpu::start (IOService *provider)
   info.cluster_type = clusterType (physical);
   info.powergate_latency = gIdleLatencyNs;
   if (gStats || gPsciIdleInstalled) { info.processor_idle = &ArmCpu::idleNotify; }
-  gBootLogicalId = logicalId & 7;
-  gCoreAffinity[logicalId & 7] = static_cast<uint64_t> (physical) & 0xff00ffffffULL;
-  gCoreClusterType[logicalId & 7] = static_cast<uint8_t> (info.cluster_type);
-  __atomic_fetch_or (&gCoreSeen, 1U << (logicalId & 7), __ATOMIC_RELEASE);
+  gBootLogicalId = logicalId & ARMCPU_SMP_SLOT_MASK;
+  gCoreAffinity[logicalId & ARMCPU_SMP_SLOT_MASK] = static_cast<uint64_t> (physical) & 0xff00ffffffULL;
+  gCoreClusterType[logicalId & ARMCPU_SMP_SLOT_MASK] = static_cast<uint8_t> (info.cluster_type);
+  __atomic_fetch_or (&gCoreSeen, 1U << (logicalId & ARMCPU_SMP_SLOT_MASK), __ATOMIC_RELEASE);
   setCPUNumber (info.log_id);
   unsigned smp = 0;
   PE_parse_boot_argn ("smp", &smp, sizeof (smp));
@@ -820,9 +827,9 @@ bool ArmCpu::finishSecondary (void)
   info.cluster_type = clusterType (static_cast<uint32_t> (affinity));
   info.powergate_latency = gIdleLatencyNs;
   if (gStats || gPsciIdleInstalled) { info.processor_idle = &ArmCpu::idleNotify; }
-  gCoreAffinity[logicalId & 7] = affinity & 0xff00ffffffULL;
-  gCoreClusterType[logicalId & 7] = static_cast<uint8_t> (info.cluster_type);
-  __atomic_fetch_or (&gCoreSeen, 1U << (logicalId & 7), __ATOMIC_RELEASE);
+  gCoreAffinity[logicalId & ARMCPU_SMP_SLOT_MASK] = affinity & 0xff00ffffffULL;
+  gCoreClusterType[logicalId & ARMCPU_SMP_SLOT_MASK] = static_cast<uint8_t> (info.cluster_type);
+  __atomic_fetch_or (&gCoreSeen, 1U << (logicalId & ARMCPU_SMP_SLOT_MASK), __ATOMIC_RELEASE);
   perfmon_interrupt_handler_func pmi = nullptr;
   kern_return_t status = ml_processor_register (&info, &machProcessor, &ipi_handler, &pmi);
   if (status != KERN_SUCCESS) { armcpu_smp_fail[logicalId] = 4; return false; }
@@ -877,7 +884,7 @@ static void retargetSpisAfterSmp (void)
   (void)spiSelectAffinity (0, &targetMask);
   gSpiNormalTargetMask = targetMask;
   armcpu_spi_target_mask = (__atomic_load_n (&gSpiParkedToBoot, __ATOMIC_ACQUIRE) != 0)
-                             ? (1U << (gBootLogicalId & 7))
+                             ? (1U << (gBootLogicalId & ARMCPU_SMP_SLOT_MASK))
                              : targetMask;
   if (gSpiCpuArg != 0) {
     const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
@@ -912,7 +919,7 @@ static void restoreSpisAfterSleep (void)
   uint32_t pending = 1;
   if (!__atomic_compare_exchange_n (&gSpiSleepPendingRestore, &pending, 0U, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) { return; }
   if (__atomic_load_n (&gSpiParkedToBoot, __ATOMIC_ACQUIRE) != 0) {
-    armcpu_spi_target_mask = 1U << (gBootLogicalId & 7);
+    armcpu_spi_target_mask = 1U << (gBootLogicalId & ARMCPU_SMP_SLOT_MASK);
     return;
   }
   const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
@@ -976,7 +983,7 @@ void ArmCpu::initCPU (bool boot)
     __asm__ volatile ("mrs %0, mpidr_el1" : "=r" (mpidr));
     armcpu_smp_seen_mpidr[logicalId] = static_cast<uint32_t> (mpidr);
     // A failure is recorded and the core parked (rather than a panic that hides the other cores' state).
-    if ((mpidr & 0xffff) != (affinity & 0xffff)) { armcpu_smp_fail[logicalId] = 1; parkCore (); }
+    if ((mpidr & 0xffffff) != (affinity & 0xffffff)) { armcpu_smp_fail[logicalId] = 1; parkCore (); }
     if (!gRemoteGic && !wakeRedistributor (true)) { armcpu_smp_fail[logicalId] = 2; parkCore (); }
     armcpu_smp_step[logicalId] = 6;
     enableGic ();
@@ -986,9 +993,9 @@ void ArmCpu::initCPU (bool boot)
     enableCPUTimeBase (true);
     setCPUState (kIOCPUStateRunning);
     armcpu_smp_step[logicalId] = 7;
-    if (boot) { armcpu_smp_running = armcpu_smp_running + 1; }
-    gCoreAffinity[logicalId & 7] = affinity & 0xff00ffffffULL;
-    __atomic_fetch_or (&gCoreOnlineMask, 1U << (logicalId & 7), __ATOMIC_RELEASE);
+    if (boot) { (void)__atomic_add_fetch (&armcpu_smp_running, 1U, __ATOMIC_SEQ_CST); }
+    gCoreAffinity[logicalId & ARMCPU_SMP_SLOT_MASK] = affinity & 0xff00ffffffULL;
+    __atomic_fetch_or (&gCoreOnlineMask, 1U << (logicalId & ARMCPU_SMP_SLOT_MASK), __ATOMIC_RELEASE);
     if (!boot) { restoreSpisAfterSleep (); }
     // XNU clears SIGPdisabled for a core the first time that core takes an IPI, and cpu_signal() silently skips a core until then; Apple's
     // CPU driver provokes it with a self-IPI from initCPU (osfmk/kern/machine.c, processor_up).
@@ -1023,8 +1030,8 @@ void ArmCpu::initCPU (bool boot)
   if (gSpiIpi) { configureBootSpiIpis (gDist); }
   enableCPUTimeBase (true);
   setCPUState (kIOCPUStateRunning);
-  gCoreAffinity[logicalId & 7] = gBootAffinity;
-  __atomic_fetch_or (&gCoreOnlineMask, 1U << (logicalId & 7), __ATOMIC_RELEASE);
+  gCoreAffinity[logicalId & ARMCPU_SMP_SLOT_MASK] = gBootAffinity;
+  __atomic_fetch_or (&gCoreOnlineMask, 1U << (logicalId & ARMCPU_SMP_SLOT_MASK), __ATOMIC_RELEASE);
   bootInitialized = true;
   if (gSelfIpi) { signalCPU (this); }
 }
@@ -1039,7 +1046,7 @@ void ArmCpu::dispatch (void *target, void *, void *, int)
 // this core. The idle timeout is left alone.
 void ArmCpu::idleNotify (cpu_id_t cpu, boolean_t enter, uint64_t *)
 {
-  const uint32_t id = static_cast<ArmCpu *> (cpu)->logicalId & 7;
+  const uint32_t id = static_cast<ArmCpu *> (cpu)->logicalId & ARMCPU_SMP_SLOT_MASK;
   ArmCpuCoreStats &core = gCore[id];
   const uint64_t now = counter ();
   if (enter) {
@@ -1072,7 +1079,7 @@ extern "C" int armcpu_psci_idle_control (int set, int value)
 
 extern "C" void armcpu_psci_set_parked_mask (uint32_t mask)
 {
-  mask &= 0xffU & ~(1U << (gBootLogicalId & 7));
+  mask &= ARMCPU_SMP_ALL_MASK & ~(1U << (gBootLogicalId & ARMCPU_SMP_SLOT_MASK));
   __atomic_store_n (&gPsciParkedMask, mask, __ATOMIC_RELEASE);
 }
 
@@ -1116,7 +1123,7 @@ extern "C" int armcpu_spi_park_to_boot (int park)
   __asm__ volatile ("dsb sy" ::: "memory");
   __atomic_store_n (&gSpiParkedToBoot, want, __ATOMIC_RELEASE);
   if (want != 0) {
-    armcpu_spi_target_mask = 1U << (gBootLogicalId & 7);
+    armcpu_spi_target_mask = 1U << (gBootLogicalId & ARMCPU_SMP_SLOT_MASK);
   } else if (gSpiNormalTargetMask != 0) {
     armcpu_spi_target_mask = gSpiNormalTargetMask;
   }
@@ -1140,13 +1147,13 @@ static void psciDebugKick (void *, uint32_t cpu)
 {
   __atomic_fetch_add (&armcpu_ipi_sent, 1, __ATOMIC_RELAXED);
   if (gSpiIpi) {
-    spiIpiSend (gDist, cpu & 7);
+    spiIpiSend (gDist, cpu & ARMCPU_SMP_SLOT_MASK);
     return;
   }
   const ml_topology_info_t *topology = ml_get_topology_info ();
   for (unsigned i = 0; i < topology->num_cpus; ++i) {
     const uint64_t aff = topology->cpus[i].phys_id;
-    if (ml_get_cpu_number (static_cast<uint32_t> (aff)) != static_cast<int> (cpu & 7)) { continue; }
+    if (ml_get_cpu_number (static_cast<uint32_t> (aff)) != static_cast<int> (cpu & ARMCPU_SMP_SLOT_MASK)) { continue; }
     const uint64_t sgi = ((aff & 0xff00000000ULL) << 16) | ((aff & 0xff0000) << 16) | ((aff & 0xff00) << 8) | (1ULL << (aff & 0xff));
     __asm__ volatile ("dsb ishst\n\tmsr icc_sgi1r_el1, %0\n\tisb" :: "r" (sgi) : "memory");
     return;
@@ -1166,7 +1173,7 @@ static void psciDebugWake (uint32_t self)
   ops.now = psciDebugNow;
   ops.kick = psciDebugKick;
   ops.ctx = nullptr;
-  (void)armcpu_psci_debug_wake (gPsciCore, ARMCPU_SMP_SLOTS, self & 7,
+  (void)armcpu_psci_debug_wake (gPsciCore, ARMCPU_SMP_SLOTS, self & ARMCPU_SMP_SLOT_MASK,
                                 gCounterHz * ARMCPU_PSCI_DEBUG_WAKE_LIMIT_US / 1000000ULL,
                                 gCounterHz * ARMCPU_PSCI_DEBUG_REKICK_US / 1000000ULL, &ops);
 }
@@ -1175,7 +1182,7 @@ boolean_t ArmCpu::psciIdleEnter (cpu_id_t cpu, boolean_t noLocalTimer, boolean_t
 {
   ArmCpu *self = static_cast<ArmCpu *> (cpu);
   if (self == nullptr || gPsciCore == nullptr || gPsciResetEntry == 0) { return FALSE; }
-  const uint32_t id = self->logicalId & 7;
+  const uint32_t id = self->logicalId & ARMCPU_SMP_SLOT_MASK;
   armcpu_psci_core &pc = gPsciCore[id];
   const uint32_t mode = __atomic_load_n (&gPsciIdleMode, __ATOMIC_ACQUIRE);
   const bool ready = __atomic_load_n (&gPsciIdleReady, __ATOMIC_ACQUIRE) != 0;
@@ -1228,7 +1235,7 @@ void ArmCpu::psciIdleResume (cpu_id_t cpu)
 {
   ArmCpu *self = static_cast<ArmCpu *> (cpu);
   if (self == nullptr || gPsciCore == nullptr) { return; }
-  const uint32_t id = self->logicalId & 7;
+  const uint32_t id = self->logicalId & ARMCPU_SMP_SLOT_MASK;
   armcpu_psci_core &pc = gPsciCore[id];
   armcpu_psci_note_resume (&pc);
   uint64_t rewakes = pc.gicr_rewakes;
@@ -1277,7 +1284,8 @@ void ArmCpu::restoreGicAfterPowerdown (uint64_t *rewakes)
 void ArmCpu::interrupt (void)
 {
   unsigned drained=0;
-  ArmCpuCoreStats &core = gCore[logicalId & 7];
+  const uint32_t slot = logicalId & ARMCPU_SMP_SLOT_MASK;
+  ArmCpuCoreStats &core = gCore[slot];
   const bool fromIdle = core.wakeOpen != 0;
   for (;;) {
     armcpu_irq_phase=1;
@@ -1295,7 +1303,7 @@ void ArmCpu::interrupt (void)
     if(diagnosePower && drained>1000000)panic("ArmCpu: IRQ drain exceeds 1000000 id=%llx timer=%llu IPI=%llu",id,armcpu_timer_interrupts,armcpu_ipi_interrupts);
     if ((id & 0xffffff) == 27) {
       armcpu_timer_interrupts = armcpu_timer_interrupts + 1;
-      armcpu_core_timer[logicalId & 7] = armcpu_core_timer[logicalId & 7] + 1;
+      armcpu_core_timer[slot] = armcpu_core_timer[slot] + 1;
       timerTaken (core, core.wakeOpen != 0);
       wokenBy (core, 0);
       armcpu_irq_phase=2;
@@ -1303,15 +1311,15 @@ void ArmCpu::interrupt (void)
       armcpu_irq_phase=3;
     } else if ((id & 0xffffff) == 0) {
       armcpu_ipi_interrupts = armcpu_ipi_interrupts + 1;
-      armcpu_core_sgi[logicalId & 7] = armcpu_core_sgi[logicalId & 7] + 1;
+      armcpu_core_sgi[slot] = armcpu_core_sgi[slot] + 1;
       wokenBy (core, 1);
       ipiTaken (core, fromIdle);
       armcpu_irq_phase=4;
       if (ipi_handler != nullptr) { ipi_handler (); }
       armcpu_irq_phase=5;
-    } else if (gSpiIpi && (id & 0xffffff) >= kIpiSpiBase && (id & 0xffffff) < kIpiSpiBase + 8) {
+    } else if (gSpiIpi && (id & 0xffffff) >= kIpiSpiBase && (id & 0xffffff) < kIpiSpiBase + ARMCPU_SMP_SLOTS) {
       armcpu_ipi_interrupts = armcpu_ipi_interrupts + 1;
-      armcpu_core_sgi[logicalId & 7] = armcpu_core_sgi[logicalId & 7] + 1;
+      armcpu_core_sgi[slot] = armcpu_core_sgi[slot] + 1;
       wokenBy (core, 1);
       ipiTaken (core, fromIdle);
       armcpu_irq_phase = 4;
@@ -1343,7 +1351,7 @@ void ArmCpu::signalCPU (IOCPU *target)
     panic ("ArmCpu: unsupported CPU signal target");
   }
   // During a debugger rendezvous the cores in a PSCI power-down are brought back before the IPI goes out.
-  if (gPsciIdleInstalled) { psciDebugWake (logicalId & 7); }
+  if (gPsciIdleInstalled) { psciDebugWake (logicalId & ARMCPU_SMP_SLOT_MASK); }
   uint64_t aff = peer->signalTarget ();
   uint64_t sgi = ((aff & 0xff00000000ULL) << 16) | ((aff & 0xff0000) << 16) |
                  ((aff & 0xff00) << 8) | (1ULL << (aff & 0xff));
@@ -1352,17 +1360,17 @@ void ArmCpu::signalCPU (IOCPU *target)
   // nothing runs between the two counter reads. The start-up IPI a core sends itself from initCPU is counted but neither stamped
   // nor timed: the core takes it only when it first unmasks interrupts, which is not a cross-core delay, and on the boot core
   // initCPU runs in thread context, where the handler could run inside the timed send.
-  ArmCpuCoreStats &core = gCore[logicalId & 7];
+  ArmCpuCoreStats &core = gCore[logicalId & ARMCPU_SMP_SLOT_MASK];
   core.sent = core.sent + 1;
   const bool timed = gStats && peer != this;
   uint64_t before = 0;
   if (timed) {
     before = counter ();
     uint64_t none = 0;
-    __atomic_compare_exchange_n (&gCore[peer->logicalId & 7].sentAt, &none, before, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+    __atomic_compare_exchange_n (&gCore[peer->logicalId & ARMCPU_SMP_SLOT_MASK].sentAt, &none, before, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
   }
   if (gSpiIpi) {
-    spiIpiSend (gDist, peer->logicalId & 7);
+    spiIpiSend (gDist, peer->logicalId & ARMCPU_SMP_SLOT_MASK);
   } else {
     __asm__ volatile ("dsb ishst\n\tmsr icc_sgi1r_el1, %0\n\tisb" :: "r" (sgi) : "memory");
   }
@@ -1379,14 +1387,14 @@ void ArmCpu::signalCPU (IOCPU *target)
 // take back, as IOCPU does by default. Both requests are counted, which says how many wakes a delayed signal would have saved.
 void ArmCpu::signalCPUDeferred (IOCPU *target)
 {
-  ArmCpuCoreStats &core = gCore[logicalId & 7];
+  ArmCpuCoreStats &core = gCore[logicalId & ARMCPU_SMP_SLOT_MASK];
   core.sentDeferred = core.sentDeferred + 1;
   signalCPU (target);
 }
 
 void ArmCpu::signalCPUCancel (IOCPU *)
 {
-  ArmCpuCoreStats &core = gCore[logicalId & 7];
+  ArmCpuCoreStats &core = gCore[logicalId & ARMCPU_SMP_SLOT_MASK];
   core.cancelled = core.cancelled + 1;
 }
 
@@ -1485,7 +1493,11 @@ extern "C" void armcpu_ipi_selftest (uint64_t aff)
 {
   uint64_t sgi = ((aff & 0xff00000000ULL) << 16) | ((aff & 0xff0000) << 16) | ((aff & 0xff00) << 8) | (1ULL << (aff & 0xff));
   armcpu_ipi_selftest_sent = armcpu_ipi_selftest_sent + 1;
-  if (gSpiIpi) { spiIpiSend (gDist, static_cast<uint32_t> ((aff >> 8) & 7)); return; }
+  if (gSpiIpi) {
+    const int core = ml_get_cpu_number (static_cast<uint32_t> (aff));
+    spiIpiSend (gDist, (core >= 0 ? static_cast<uint32_t> (core) : static_cast<uint32_t> (aff >> 8)) & ARMCPU_SMP_SLOT_MASK);
+    return;
+  }
   __asm__ volatile ("dsb ishst\n\tmsr icc_sgi1r_el1, %0\n\tisb" :: "r" (sgi) : "memory");
 }
 
@@ -1629,7 +1641,7 @@ static void sleepBootWait (void)
   // Secondary cores are powered off during platform sleep; route registered SPIs to the boot core so wake sources reach WFI,
   // and clear non-boot online bits so secondary wake restores P-core routes once all cores return.
   if (gSpiCpuArg != 0 && __atomic_load_n (&gSmpSpiReady, __ATOMIC_ACQUIRE) != 0) {
-    __atomic_store_n (&gCoreOnlineMask, 1U << (gBootLogicalId & 7), __ATOMIC_RELEASE);
+    __atomic_store_n (&gCoreOnlineMask, 1U << (gBootLogicalId & ARMCPU_SMP_SLOT_MASK), __ATOMIC_RELEASE);
     const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
     for (uint32_t slot = 0; slot < used; slot++) {
       write64 (gDist, 0x6000 + 8 * gSpi[slot].id, gBootAffinity);
@@ -1843,6 +1855,10 @@ kern_return_t ArmCpu::startCPU (vm_offset_t, vm_offset_t)
   armcpu_smp_step[logicalId] = 4;
   int64_t result = psciCall (hvc, 0xc4000003ULL, affinity & 0xff00ffffffULL, entry, 0);
   armcpu_smp_psci_rc[logicalId] = static_cast<int32_t> (result);
+  if (result != 0) {
+    printf ("ArmCpu: PSCI CPU_ON failed for CPU %u (MPIDR 0x%llx): rc=%lld\n",
+            logicalId, static_cast<unsigned long long> (affinity & 0xff00ffffffULL), static_cast<long long> (result));
+  }
   return result == 0 ? KERN_SUCCESS : KERN_FAILURE;
 }
 
@@ -2008,9 +2024,12 @@ extern "C" unsigned armcpu_stats_row (unsigned index, char *row, unsigned size)
         if (gPsciCore[c].last_err != 0) { lastErr = gPsciCore[c].last_err; }
       }
     }
+    unsigned pdCount = 8;
+    for (unsigned c = 8; c < ARMCPU_SMP_SLOTS; c++) {
+      if ((seen & (1U << c)) != 0 || pdCpu[c] != 0) { pdCount = c + 1; }
+    }
     snprintf (row, size,
-              "[cpu psci] mode=%u ready=%u park=0x%x entry=0x%llx att=%llu pd=%llu inl=%llu err=%llu last=%d mig=%llu skt=%llu sks=%llu gicr=%llu | pd_cpu=%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu"
-              " | dbg wake=%llu to=%llu skip=%llu most_us=%llu",
+              "[cpu psci] mode=%u ready=%u park=0x%x entry=0x%llx att=%llu pd=%llu inl=%llu err=%llu last=%d mig=%llu skt=%llu sks=%llu gicr=%llu | pd_cpu=",
               __atomic_load_n (&gPsciIdleMode, __ATOMIC_RELAXED),
               __atomic_load_n (&gPsciIdleReady, __ATOMIC_RELAXED),
               __atomic_load_n (&gPsciParkedMask, __ATOMIC_RELAXED),
@@ -2018,14 +2037,18 @@ extern "C" unsigned armcpu_stats_row (unsigned index, char *row, unsigned size)
               static_cast<unsigned long long> (att), static_cast<unsigned long long> (pd),
               static_cast<unsigned long long> (inl), static_cast<unsigned long long> (err), lastErr,
               static_cast<unsigned long long> (mig), static_cast<unsigned long long> (skt),
-              static_cast<unsigned long long> (sks), static_cast<unsigned long long> (gicr),
-              static_cast<unsigned long long> (pdCpu[0]), static_cast<unsigned long long> (pdCpu[1]),
-              static_cast<unsigned long long> (pdCpu[2]), static_cast<unsigned long long> (pdCpu[3]),
-              static_cast<unsigned long long> (pdCpu[4]), static_cast<unsigned long long> (pdCpu[5]),
-              static_cast<unsigned long long> (pdCpu[6]), static_cast<unsigned long long> (pdCpu[7]),
-              static_cast<unsigned long long> (dbgWakes), static_cast<unsigned long long> (dbgTimeouts),
-              static_cast<unsigned long long> (dbgSkips),
-              static_cast<unsigned long long> (gCounterHz != 0 ? dbgMost * 1000000ULL / gCounterHz : 0));
+              static_cast<unsigned long long> (sks), static_cast<unsigned long long> (gicr));
+    unsigned n = static_cast<unsigned> (strnlen (row, size));
+    for (unsigned c = 0; c < pdCount && n + 1 < size; c++) {
+      snprintf (row + n, size - n, "%s%llu", c != 0 ? "/" : "", static_cast<unsigned long long> (pdCpu[c]));
+      n = static_cast<unsigned> (strnlen (row, size));
+    }
+    if (n + 1 < size) {
+      snprintf (row + n, size - n, " | dbg wake=%llu to=%llu skip=%llu most_us=%llu",
+                static_cast<unsigned long long> (dbgWakes), static_cast<unsigned long long> (dbgTimeouts),
+                static_cast<unsigned long long> (dbgSkips),
+                static_cast<unsigned long long> (gCounterHz != 0 ? dbgMost * 1000000ULL / gCounterHz : 0));
+    }
     return static_cast<unsigned> (strnlen (row, size));
   }
   if (!gStats) { return 0; }
