@@ -74,6 +74,7 @@ extern "C" boolean_t (*arm64_platform_idle_enter_hook) (cpu_id_t cpu_id, boolean
                                                         boolean_t (*migrate_local_timers) (void)) __attribute__((weak_import));
 extern "C" void (*arm64_platform_idle_resume_hook) (cpu_id_t cpu_id) __attribute__((weak_import));
 extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
+extern "C" volatile uint32_t native_external_display_active __attribute__((weak_import));
 extern "C" volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
 extern "C" bool sheng_sched_has_active_gpu_render (void) __attribute__((weak_import));
 extern "C" void ml_arm_sleep (void) __attribute__ ((noreturn));
@@ -1188,7 +1189,10 @@ boolean_t ArmCpu::psciIdleEnter (cpu_id_t cpu, boolean_t noLocalTimer, boolean_t
   const bool ready = __atomic_load_n (&gPsciIdleReady, __ATOMIC_ACQUIRE) != 0;
   const bool sleeping = (&sheng_system_sleeping != nullptr && __atomic_load_n (&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0) ||
                         ml_is_quiescing ();
-  const bool panelOff = (&native_legacy_panel_off != nullptr && __atomic_load_n (&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0);
+  const bool extDisplayOn = (&native_external_display_active != nullptr &&
+                             __atomic_load_n (&native_external_display_active, __ATOMIC_ACQUIRE) != 0);
+  const bool panelOff = (&native_legacy_panel_off != nullptr &&
+                         __atomic_load_n (&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0) && !extDisplayOn;
   const bool activeGpu = (&sheng_sched_has_active_gpu_render != nullptr && sheng_sched_has_active_gpu_render ());
   const uint32_t parkedMask = __atomic_load_n (&gPsciParkedMask, __ATOMIC_ACQUIRE);
   const bool debugSync = debuggerRendezvous ();
