@@ -504,10 +504,10 @@ IOService *ArmCpu::probe (IOService *provider, SInt32 *score)
   }
   memcpy (&id, reg->getBytesNoCopy (), sizeof (id));
   if (ml_get_cpu_number (id) != ml_get_boot_cpu_number ()) {
-    unsigned smp = 0;
+    unsigned smp = 1;
     PE_parse_boot_argn ("smp", &smp, sizeof (smp));
     if (smp == 0 || ml_get_cpu_number (id) < 0 || ml_get_cpu_number (id) >= ARMCPU_SMP_SLOTS) {
-      return nullptr; // Secondary startup is opt-in (smp=1).
+      return nullptr; // Secondary startup is enabled by default (override with smp=0).
     }
   }
   return IOCPU::probe (provider, score);
@@ -681,10 +681,10 @@ bool ArmCpu::start (IOService *provider)
   unsigned skip = 0;
   PE_parse_boot_argn ("armcpu-skip-gic", &skip, sizeof (skip));
   skipGic = skip != 0;
-  unsigned selfIpi = 0;
+  unsigned selfIpi = 1;
   PE_parse_boot_argn ("armcpu-self-ipi", &selfIpi, sizeof (selfIpi));
   gSelfIpi = selfIpi == 1;
-  unsigned spiIpi = 0;
+  unsigned spiIpi = 1;
   PE_parse_boot_argn ("armcpu-spi-ipi", &spiIpi, sizeof (spiIpi));
   gSpiIpi = spiIpi == 1;
   unsigned diagnostic = 0;
@@ -775,7 +775,7 @@ bool ArmCpu::start (IOService *provider)
   gCoreClusterType[logicalId & ARMCPU_SMP_SLOT_MASK] = static_cast<uint8_t> (info.cluster_type);
   __atomic_fetch_or (&gCoreSeen, 1U << (logicalId & ARMCPU_SMP_SLOT_MASK), __ATOMIC_RELEASE);
   setCPUNumber (info.log_id);
-  unsigned smp = 0;
+  unsigned smp = 1;
   PE_parse_boot_argn ("smp", &smp, sizeof (smp));
   gSmpWanted = smp != 0;
   unsigned remote = 0;
