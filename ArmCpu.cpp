@@ -60,6 +60,15 @@ volatile int32_t armcpu_psci[4];
 // CPU_OFF that returned (a CPU_OFF that works does not return).
 volatile struct armcpu_sleep_stats armcpu_sleep_stats;
 volatile int32_t armcpu_sleep_last_cpu_off_rc = 0;
+// Per-core PSCI CPU_SUSPEND (0x4 retention) idle & deep-sleep telemetry.
+volatile uint64_t armcpu_psci_idle_entries[8];
+volatile uint32_t armcpu_psci_idle_fails[8];
+volatile int32_t armcpu_psci_idle_last_rc = 0;
+volatile uint32_t armcpu_sleep_psci_entries = 0;
+volatile uint32_t armcpu_sleep_psci_depth = 0;
+volatile int32_t armcpu_sleep_psci_last_rc = 0;
+extern volatile uint32_t iceland_perf_mode __attribute__((weak_import));
+void armcpu_psci_idle_hold (uint32_t bit, bool hold);
 }
 // The board XNU patch's hook in ml_arm_sleep (osfmk/arm64/cpu.c): called on each core on its way to sleep, the boot core last.
 extern "C" void (*arm64_platform_sleep_hook) (boolean_t boot_cpu) __attribute__((weak_import));
@@ -105,11 +114,25 @@ static uint32_t gIdleLatencyNs = 0;
 // Platform sleep (see the functions above ArmCpu::enableCPUTimeBase).
 static bool gSleepEnabled = false;                         // platform-sleep=1
 static bool gSleepHvc = false;                             // the PSCI conduit, from /psci
+static bool gPsciHvc = false;
+static bool gPsciIdleEnabled = false;                      // active-idle PSCI CPU_SUSPEND(0x4)
+static bool gPsciSleepOk = false;                          // deep-sleep boot-core PSCI CPU_SUSPEND(0x4)
+static volatile uint32_t gPsciIdleHold = 0;                // bitmask of holders inhibiting PSCI idle (bit 0 = USB host)
 static uint32_t gSleepWakeAfterS = 0;                      // platform-sleep-wake-after=<seconds>; 0 none
 static const struct armcpu_sleep_board *volatile gSleepBoard = nullptr;
 static const uint32_t kVirtualTimerPpi = 27;
 static bool psciConduit (bool *hvc);
+static int64_t psciCall (bool hvc, uint64_t function, uint64_t a, uint64_t b, uint64_t c);
 static void armcpuPlatformSleep (boolean_t bootCpu);
+
+extern "C" void armcpu_psci_idle_hold (uint32_t bit, bool hold)
+{
+  if (hold) {
+    __atomic_fetch_or (&gPsciIdleHold, bit, __ATOMIC_ACQ_REL);
+  } else {
+    __atomic_fetch_and (&gPsciIdleHold, ~bit, __ATOMIC_ACQ_REL);
+  }
+}
 
 class ArmCpu : public IOCPU {
   OSDeclareDefaultStructors (ArmCpu)
@@ -200,17 +223,33 @@ static void write64 (uintptr_t base, unsigned offset, uint64_t value)
   __asm__ volatile ("str %0, [%1]" :: "r" (value), "r" (base + offset) : "memory");
 }
 
+static bool waitClear (uintptr_t base, unsigned offset, uint32_t mask);
+static volatile uint32_t gSpiIpiLock = 0;
+
 // Distributor side of the software IPI of logical core `core`: group 1, edge-triggered, priority 0x80, routed to affinity `aff`, enabled.
+// Serialized with gSpiIpiLock because secondary cores enter initCPU concurrently and all 8 IPI SPIs (1008..1015) share GICD_IGROUPR31 and GICD_ICFGR63.
 static void spiIpiConfigure (uintptr_t dist, uint32_t core, uint64_t aff)
 {
   const uint32_t id = kIpiSpiBase + core;
-  write32 (dist, 0x80 + (id / 32) * 4, read32 (dist, 0x80 + (id / 32) * 4) | (1U << (id % 32)));
-  write32 (dist, 0xc00 + (id / 16) * 4, read32 (dist, 0xc00 + (id / 16) * 4) | (2U << ((id % 16) * 2)));
-  write32 (dist, 0x400 + (id / 4) * 4, 0x80808080);
+  const uint32_t word = (id / 32) * 4;
+  const uint32_t bit = 1U << (id % 32);
+  while (__atomic_test_and_set (&gSpiIpiLock, __ATOMIC_ACQUIRE)) {
+    __asm__ volatile ("yield" ::: "memory");
+  }
+  write32 (dist, 0x180 + word, bit);   // ICENABLER
+  __asm__ volatile ("dsb sy" ::: "memory");
+  waitClear (dist, 0, 1U << 31);
+  write32 (dist, 0x280 + word, bit);   // ICPENDR: clear stale pending state across sleep
+  write32 (dist, 0x380 + word, bit);   // ICACTIVER: clear stale active state across sleep
+  write32 (dist, 0x80 + word, read32 (dist, 0x80 + word) | bit);
+  write32 (dist, 0xc00 + (id / 16) * 4, (read32 (dist, 0xc00 + (id / 16) * 4) & ~(3U << ((id % 16) * 2))) | (2U << ((id % 16) * 2)));
+  write8 (dist, 0x400 + id, 0x80);
   write64 (dist, 0x6000 + 8 * id, aff & 0xff00ffffffULL);
   __asm__ volatile ("dsb sy" ::: "memory");
-  write32 (dist, 0x100 + (id / 32) * 4, 1U << (id % 32));
+  write32 (dist, 0x100 + word, bit);   // ISENABLER
   __asm__ volatile ("dsb sy" ::: "memory");
+  waitClear (dist, 0, 1U << 31);
+  __atomic_clear (&gSpiIpiLock, __ATOMIC_RELEASE);
 }
 
 static void spiIpiSend (uintptr_t dist, uint32_t core)
@@ -472,18 +511,19 @@ bool ArmCpu::wakeRedistributor (bool local)
   // local: this core finds its own frame from MPIDR. Remote: the boot CPU prepares a not-yet-started core's frame
   // from the DT affinity, so the new core never needs GIC MMIO of its own.
   if (local) { __asm__ volatile ("mrs %0, mpidr_el1" : "=r" (affinity)); }
-  uint32_t target = static_cast<uint32_t> ((affinity & 0xffffff) | ((affinity >> 8) & 0xff000000));
-  redist = 0;
-  for (uint64_t offset = 0; offset + 0x20000 <= redistSize;) {
-    armcpu_gic_typer_probe[0] = static_cast<uint32_t> (offset);
-    uint64_t typer = read64 (frames + offset, 8);
-    armcpu_gic_typer_probe[1] = static_cast<uint32_t> (typer);
-    if (static_cast<uint32_t> (typer >> 32) == target) {
-      redist = frames + offset;
-      break;
+  if (redist == 0) {
+    uint32_t target = static_cast<uint32_t> ((affinity & 0xffffff) | ((affinity >> 8) & 0xff000000));
+    for (uint64_t offset = 0; offset + 0x20000 <= redistSize;) {
+      armcpu_gic_typer_probe[0] = static_cast<uint32_t> (offset);
+      uint64_t typer = read64 (frames + offset, 8);
+      armcpu_gic_typer_probe[1] = static_cast<uint32_t> (typer);
+      if (static_cast<uint32_t> (typer >> 32) == target) {
+        redist = frames + offset;
+        break;
+      }
+      if ((typer & 16) != 0) { break; }
+      offset += gRedistStride != 0 ? gRedistStride : ((typer & 2) != 0 ? 0x40000 : 0x20000);
     }
-    if ((typer & 16) != 0) { break; }
-    offset += gRedistStride != 0 ? gRedistStride : ((typer & 2) != 0 ? 0x40000 : 0x20000);
   }
   if (redist == 0) { return false; }
   write32 (redist, 0x14, read32 (redist, 0x14) & ~2U);
@@ -526,7 +566,11 @@ void ArmCpu::enableGic (void)
   if (!secondary) { gBootAffinity = affinity & 0xff00ffffffULL; }
   if (!secondary || !gRemoteGic) {
     write32 (redist + 0x10000, 0x100, kSgiPpiEnable);
-    write32 (dist, 0, read32 (dist, 0) | 0x12U);
+    // Only the boot core updates GICD_CTLR: concurrent unlocked RMW from secondary cores
+    // waking from sleep races with GICD_CTLR.RWP polling in spiIpiConfigure().
+    if (!secondary) {
+      write32 (dist, 0, read32 (dist, 0) | 0x12U);
+    }
   }
   value = 1;
   __asm__ volatile ("msr icc_igrpen1_el1, %0\n\tdsb sy\n\tisb" :: "r" (value) : "memory");
@@ -601,6 +645,25 @@ bool ArmCpu::start (IOService *provider)
       gSleepEnabled = true;
       arm64_platform_sleep_hook = &armcpuPlatformSleep;
     }
+    // Probe PSCI CPU_SUSPEND (0xc4000001) once on the boot core so both active idle (Mode 0/1)
+    // and deep sleep boot-core wait can enter PSCI core retention (state 0x4) instead of plain WFI.
+    unsigned psciIdleArg = 1;
+    PE_parse_boot_argn ("psci-idle", &psciIdleArg, sizeof (psciIdleArg));
+    if (!skipGic && gCounterHz != 0 && psciConduit (&gPsciHvc)) {
+      const int32_t ver = static_cast<int32_t> (psciCall (gPsciHvc, 0x84000000ULL, 0, 0, 0));
+      armcpu_psci[1] = ver;
+      armcpu_psci[0] = 1;
+      if (ver >= 0x10000) {
+        const int32_t feat = static_cast<int32_t> (psciCall (gPsciHvc, 0x8400000aULL, 0xc4000001ULL, 0, 0));
+        armcpu_psci[2] = feat;
+        armcpu_psci[3] = static_cast<int32_t> (psciCall (gPsciHvc, 0x8400000aULL, 0x8400000fULL, 0, 0));
+        armcpu_psci[0] = 2;
+        if (feat >= 0) {
+          gPsciSleepOk = true;
+          if (psciIdleArg != 0) { gPsciIdleEnabled = true; }
+        }
+      }
+    }
   }
   cpuName = OSSymbol::withCStringNoCopy ("ARM architectural boot CPU");
   if (cpuName == nullptr) { return false; }
@@ -611,7 +674,7 @@ bool ArmCpu::start (IOService *provider)
   info.cluster_id = static_cast<uint32_t> (ml_get_cluster_number (physical));
   info.cluster_type = clusterType (physical);
   info.powergate_latency = gIdleLatencyNs;
-  if (gStats) { info.processor_idle = &ArmCpu::idleNotify; }
+  if (gStats || gPsciIdleEnabled) { info.processor_idle = &ArmCpu::idleNotify; }
   __atomic_fetch_or (&gCoreSeen, 1U << (logicalId & 7), __ATOMIC_RELEASE);
   setCPUNumber (info.log_id);
   unsigned smp = 0;
@@ -666,14 +729,20 @@ bool ArmCpu::finishSecondary (void)
   info.cluster_id = static_cast<uint32_t> (ml_get_cluster_number (static_cast<uint32_t> (affinity)));
   info.cluster_type = clusterType (static_cast<uint32_t> (affinity));
   info.powergate_latency = gIdleLatencyNs;
-  if (gStats) { info.processor_idle = &ArmCpu::idleNotify; }
+  if (gStats || gPsciIdleEnabled) { info.processor_idle = &ArmCpu::idleNotify; }
   __atomic_fetch_or (&gCoreSeen, 1U << (logicalId & 7), __ATOMIC_RELEASE);
+  // Set CPU number and initial state BEFORE ml_processor_register(): on XNU-12377
+  // (!USE_APPLEARMSMP) ml_processor_register() immediately calls processor_boot() ->
+  // startCPU() asynchronously, so a fast secondary core can reach initCPU(true) ->
+  // setCPUState(kIOCPUStateRunning) before ml_processor_register() returns. Calling
+  // setCPUState(kIOCPUStateUninitalized) afterwards would clobber kIOCPUStateRunning
+  // back to Uninitialized and cause IOCPUSleepKernel() to skip shutting down the core.
+  setCPUNumber (info.log_id);
+  setCPUState (kIOCPUStateUninitalized);
+  armcpu_smp_step[logicalId] = 2;
   perfmon_interrupt_handler_func pmi = nullptr;
   kern_return_t status = ml_processor_register (&info, &machProcessor, &ipi_handler, &pmi);
   if (status != KERN_SUCCESS) { armcpu_smp_fail[logicalId] = 4; return false; }
-  setCPUNumber (info.log_id);
-  armcpu_smp_step[logicalId] = 2;
-  setCPUState (kIOCPUStateUninitalized);
   registerService ();
   startSecondary ();
   return true;
@@ -750,7 +819,7 @@ void ArmCpu::initCPU (bool boot)
     __asm__ volatile ("mrs %0, mpidr_el1" : "=r" (mpidr));
     armcpu_smp_seen_mpidr[logicalId] = static_cast<uint32_t> (mpidr);
     // A failure is recorded and the core parked (rather than a panic that hides the other cores' state).
-    if ((mpidr & 0xffff) != (affinity & 0xffff)) { armcpu_smp_fail[logicalId] = 1; parkCore (); }
+    if ((mpidr & 0xffffff) != (affinity & 0xffffff)) { armcpu_smp_fail[logicalId] = 1; parkCore (); }
     if (!gRemoteGic && !wakeRedistributor (true)) { armcpu_smp_fail[logicalId] = 2; parkCore (); }
     armcpu_smp_step[logicalId] = 6;
     enableGic ();
@@ -807,20 +876,52 @@ void ArmCpu::dispatch (void *target, void *, void *, int)
 // this core. The idle timeout is left alone.
 void ArmCpu::idleNotify (cpu_id_t cpu, boolean_t enter, uint64_t *)
 {
-  ArmCpuCoreStats &core = gCore[static_cast<ArmCpu *> (cpu)->logicalId & 7];
-  const uint64_t now = counter ();
-  if (enter) {
-    if (core.wakeOpen != 0) { core.wakeOpen = 0; core.wokenBy[3] = core.wokenBy[3] + 1; }
-    core.idleSince = now;
-    return;
+  const uint32_t lid = static_cast<ArmCpu *> (cpu)->logicalId & 7u;
+  ArmCpuCoreStats &core = gCore[lid];
+  if (gStats) {
+    const uint64_t now = counter ();
+    if (enter) {
+      if (core.wakeOpen != 0) { core.wakeOpen = 0; core.wokenBy[3] = core.wokenBy[3] + 1; }
+      core.idleSince = now;
+    } else if (core.idleSince != 0) {
+      const uint64_t ticks = now - core.idleSince;
+      const unsigned slot = range (ticks, gCounterHz / 10000, gCounterHz / 1000, gCounterHz / 125);
+      core.idlePeriods[slot] = core.idlePeriods[slot] + 1;
+      core.idleTicks[slot] = core.idleTicks[slot] + ticks;
+      core.idleSince = 0;
+      core.wakeOpen = 1;
+    }
   }
-  if (core.idleSince == 0) { return; }
-  const uint64_t ticks = now - core.idleSince;
-  const unsigned slot = range (ticks, gCounterHz / 10000, gCounterHz / 1000, gCounterHz / 125);
-  core.idlePeriods[slot] = core.idlePeriods[slot] + 1;
-  core.idleTicks[slot] = core.idleTicks[slot] + ticks;
-  core.idleSince = 0;
-  core.wakeOpen = 1;
+  if (!enter) { return; }
+  if (!__atomic_load_n (&gPsciIdleEnabled, __ATOMIC_RELAXED) || gCounterHz == 0) { return; }
+  if (ml_is_quiescing ()) { return; }
+  // Keep Performance (Mode 2) and Extreme (Mode 3) on zero-latency WFI; enable PSCI core retention
+  // in PowerSave (Mode 0) and Balanced (Mode 1), except when USB host role inhibits PSCI idle.
+  if (&iceland_perf_mode != nullptr && __atomic_load_n (&iceland_perf_mode, __ATOMIC_RELAXED) >= 2u) { return; }
+  if (__atomic_load_n (&gPsciIdleHold, __ATOMIC_ACQUIRE) != 0u) { return; }
+  uint64_t ctl = 0, tvalRaw = 0;
+  __asm__ volatile ("mrs %0, cntv_ctl_el0" : "=r" (ctl));
+  __asm__ volatile ("mrs %0, cntv_tval_el0" : "=r" (tvalRaw));
+  const bool timerArmed = ((ctl & 3ULL) == 1ULL);
+  const int32_t tval = static_cast<int32_t> (static_cast<uint32_t> (tvalRaw));
+  // SM8850P DT min-residency: 560 us (M-cores 0..5), 686 us (P-cores 6..7)
+  const uint64_t minTicks = (lid < 6u) ? (gCounterHz * 560ULL / 1000000ULL)
+                                       : (gCounterHz * 686ULL / 1000000ULL);
+  if (!timerArmed || (tval > 0 && static_cast<uint64_t> (tval) >= minTicks)) {
+    __asm__ volatile ("dsb sy" ::: "memory");
+    const int64_t rc = psciCall (gPsciHvc, 0xc4000001ULL, 0x4ULL, 0, 0);
+    __asm__ volatile ("isb" ::: "memory");
+    if (rc == 0) {
+      armcpu_psci_idle_entries[lid] = armcpu_psci_idle_entries[lid] + 1;
+    } else {
+      armcpu_psci_idle_last_rc = static_cast<int32_t> (rc);
+      const uint32_t fails = armcpu_psci_idle_fails[lid] + 1;
+      armcpu_psci_idle_fails[lid] = fails;
+      if (fails >= 16u) {
+        __atomic_store_n (&gPsciIdleEnabled, false, __ATOMIC_RELEASE);
+      }
+    }
+  }
 }
 
 void ArmCpu::interrupt (void)
@@ -1050,6 +1151,7 @@ extern "C" int armcpu_sleep_register (const struct armcpu_sleep_board *board)
 
 static void sleepCoreOff (void)
 {
+  __asm__ volatile ("msr daifset, #15" ::: "memory");
   uint64_t value = 2;   // timer masked
   __asm__ volatile ("msr cntv_ctl_el0, %0\n\tisb" :: "r" (value) : "memory");
   value = 0;
@@ -1128,6 +1230,12 @@ static void sleepBootWait (void)
   (void)waitClear (gDist, 0, 1U << 31);
   for (unsigned w = 1; w < words; w++) { if (keep[w] != 0) { write32 (gDist, 0x100 + 4 * w, keep[w]); } }
   if (board != nullptr && board->prepare != nullptr) { board->prepare (); }
+  int64_t osiRc = -1;
+  uint32_t psciLevel = gPsciSleepOk ? 3U : 0U;   // 3=system(0x0200c354), 2=cluster(0x01000054), 1=core(0x4), 0=WFI
+  uint32_t psciImmed = 0;
+  if (gPsciSleepOk) {
+    osiRc = psciCall (gSleepHvc, 0x8400000fULL, 1, 0, 0);   // PSCI_SET_SUSPEND_MODE(OSI)
+  }
   sleepArmTimer (armcpu_sleep_next (wakeAt, tickAt));
   uint64_t value = 1;
   __asm__ volatile ("msr icc_igrpen1_el1, %0\n\tdsb sy\n\tisb" :: "r" (value) : "memory");
@@ -1136,7 +1244,30 @@ static void sleepBootWait (void)
   uint32_t intid = ARMCPU_SLEEP_SPURIOUS;
   enum armcpu_wake_reason reason = ArmcpuWakeNone;
   for (;;) {
-    __asm__ volatile ("dsb sy\n\twfi\n\tisb" ::: "memory");
+    __asm__ volatile ("dsb sy" ::: "memory");
+    if (psciLevel > 0U) {
+      // Secondary cores are in PSCI CPU_OFF; cascade system APPS-PC (0x0200c354) -> cluster CL5 (0x01000054) -> core C4 (0x4) -> WFI.
+      const uint64_t param = (psciLevel == 3U) ? 0x0200c354ULL :
+                             (psciLevel == 2U) ? 0x01000054ULL : 0x4ULL;
+      const uint64_t t0 = counter ();
+      const int64_t rc = psciCall (gSleepHvc, 0xc4000001ULL, param, 0, 0);
+      const uint64_t dt = counter () - t0;
+      armcpu_sleep_psci_last_rc = static_cast<int32_t> (rc);
+      if (rc == 0) {
+        armcpu_sleep_psci_entries = armcpu_sleep_psci_entries + 1;
+        if (dt < (gCounterHz / 50000ULL) + 1ULL) {
+          if (++psciImmed >= 64U) { psciLevel = 0U; }
+        } else {
+          psciImmed = 0U;
+          if (psciLevel > armcpu_sleep_psci_depth) { armcpu_sleep_psci_depth = psciLevel; }
+        }
+      } else {
+        psciLevel = psciLevel - 1U;
+      }
+    } else {
+      __asm__ volatile ("wfi" ::: "memory");
+    }
+    __asm__ volatile ("isb" ::: "memory");
     uint64_t hppir;
     __asm__ volatile ("mrs %0, icc_hppir1_el1" : "=r" (hppir));
     intid = static_cast<uint32_t> (hppir & 0xffffff);
@@ -1185,6 +1316,9 @@ static void sleepBootWait (void)
   value = 0;
   __asm__ volatile ("msr icc_igrpen1_el1, %0\n\tdsb sy\n\tisb" :: "r" (value) : "memory");
   sleepArmTimer (ARMCPU_SLEEP_NEVER);
+  if (osiRc == 0) {
+    (void)psciCall (gSleepHvc, 0x8400000fULL, 0, 0, 0);   // PSCI_SET_SUSPEND_MODE(PC)
+  }
   if (board != nullptr && board->restore != nullptr) { board->restore (); }
   for (unsigned w = 1; w < words; w++) { write32 (gDist, 0x180 + 4 * w, 0xffffffff); }
   (void)waitClear (gDist, 0, 1U << 31);
@@ -1248,8 +1382,15 @@ static void cleanToMemory (const void *start, size_t length)
 kern_return_t ArmCpu::startCPU (vm_offset_t, vm_offset_t)
 {
   if (!secondary) { return KERN_NOT_SUPPORTED; }
+  static volatile uint32_t gCachedConduit = 0; // 0 unknown, 1 smc, 2 hvc
+  uint32_t cached = __atomic_load_n (&gCachedConduit, __ATOMIC_ACQUIRE);
   bool hvc = false;
-  if (!psciConduit (&hvc)) { armcpu_smp_psci_rc[logicalId] = -1001; return KERN_NOT_SUPPORTED; }
+  if (cached == 0) {
+    if (!psciConduit (&hvc)) { armcpu_smp_psci_rc[logicalId] = -1001; return KERN_NOT_SUPPORTED; }
+    __atomic_store_n (&gCachedConduit, hvc ? 2U : 1U, __ATOMIC_RELEASE);
+  } else {
+    hvc = (cached == 2U);
+  }
   armcpu_smp_conduit = hvc ? 2 : 1;
   static volatile uint32_t asked = 0;
   if (gStats && __atomic_exchange_n (&asked, 1U, __ATOMIC_ACQ_REL) == 0) {
@@ -1271,9 +1412,28 @@ kern_return_t ArmCpu::startCPU (vm_offset_t, vm_offset_t)
   cleanToMemory (LowResetVectorBase, 0x10000);   // reset vector, start_cpu and the code up to the MMU enable
   cleanToMemory (ResetHandlerData, 0x1000);
   cleanToMemory (const_boot_args, 0x1000);
+  armcpu_smp_fail[logicalId] = 0;
   armcpu_smp_step[logicalId] = 4;
-  int64_t result = psciCall (hvc, 0xc4000003ULL, affinity & 0xff00ffffffULL, entry, 0);
+  int64_t result = -1;
+  for (unsigned attempt = 0; attempt < 50; ++attempt) {
+    result = psciCall (hvc, 0xc4000003ULL, affinity & 0xff00ffffffULL, entry, 0);
+    if (result == 0) { break; }
+    // Transient PSCI responses (ALREADY_ON=-4, ON_PENDING=-7, DENIED=-3, INTERNAL_FAILURE=-6) can occur
+    // if firmware is still completing a power transition; wait briefly and retry.
+    const uint64_t waitStart = counter ();
+    const uint64_t delayTicks = gCounterHz ? (gCounterHz / 5000ULL) : 4000ULL; // ~200 us
+    while (counter () - waitStart < delayTicks) { __asm__ volatile ("yield" ::: "memory"); }
+  }
   armcpu_smp_psci_rc[logicalId] = static_cast<int32_t> (result);
+  // On sleep wake, serialize secondary core GIC/redistributor bring-up (up to 50 ms per core)
+  // so 7 waking cores do not contend on PSCI/GIC MMIO simultaneously.
+  if (result == 0 && armcpu_sleep_stats.entries > 0 && gCounterHz != 0) {
+    const uint64_t started = counter ();
+    const uint64_t limit = gCounterHz / 20ULL; // 50 ms
+    while (armcpu_smp_step[logicalId] < 7 && armcpu_smp_fail[logicalId] == 0 && (counter () - started) < limit) {
+      __asm__ volatile ("yield" ::: "memory");
+    }
+  }
   return result == 0 ? KERN_SUCCESS : KERN_FAILURE;
 }
 
@@ -1390,18 +1550,18 @@ extern "C" unsigned armcpu_stats_row (unsigned index, char *row, unsigned size)
     for (unsigned c = 0; c < ARMCPU_SMP_SLOTS; c++) {
       sent += gCore[c].sent; taken += armcpu_core_sgi[c]; deferred += gCore[c].sentDeferred; cancelled += gCore[c].cancelled;
     }
-    snprintf (row, size, "[cpu wake] ipi sent=%llu taken=%llu deferred=%llu cancel=%llu | sched init completed=%u | idle latency us=%u | psci ",
+    snprintf (row, size, "[cpu] ipi s=%llu t=%llu d=%llu c=%llu init=%u lat=%u psci ",
               static_cast<unsigned long long> (sent), static_cast<unsigned long long> (taken),
               static_cast<unsigned long long> (deferred), static_cast<unsigned long long> (cancelled), armcpu_cpu_init_completed,
               gIdleLatencyNs / 1000U);
     const unsigned n = static_cast<unsigned> (strnlen (row, size));
     if (n + 1 < size) {
       if (armcpu_psci[0] == 0) {
-        snprintf (row + n, size - n, "not asked");
+        snprintf (row + n, size - n, "na");
       } else if (armcpu_psci[0] == 1) {
-        snprintf (row + n, size - n, "version=%x", static_cast<uint32_t> (armcpu_psci[1]));
+        snprintf (row + n, size - n, "v=%x", static_cast<uint32_t> (armcpu_psci[1]));
       } else {
-        snprintf (row + n, size - n, "version=%x suspend=%d mode=%d", static_cast<uint32_t> (armcpu_psci[1]), armcpu_psci[2], armcpu_psci[3]);
+        snprintf (row + n, size - n, "v=%x s=%d m=%d", static_cast<uint32_t> (armcpu_psci[1]), armcpu_psci[2], armcpu_psci[3]);
       }
     }
     return static_cast<unsigned> (strnlen (row, size));
@@ -1418,7 +1578,7 @@ extern "C" unsigned armcpu_stats_row (unsigned index, char *row, unsigned size)
   const ArmCpuCoreStats &core = gCore[cpu];
   const uint64_t hz = gCounterHz;
   if (timerRow) {
-    snprintf (row, size, "[cpu%u timer] late awake %u/%u/%u/%u us=%llu | late in idle %u/%u/%u/%u us=%llu", cpu,
+    snprintf (row, size, "[c%u tmr] aw %u/%u/%u/%u %llu | id %u/%u/%u/%u %llu", cpu,
               core.timerLate[0][0], core.timerLate[0][1], core.timerLate[0][2], core.timerLate[0][3],
               static_cast<unsigned long long> (core.timerLateMost[0] * 1000000ULL / hz),
               core.timerLate[1][0], core.timerLate[1][1], core.timerLate[1][2], core.timerLate[1][3],
@@ -1426,8 +1586,7 @@ extern "C" unsigned armcpu_stats_row (unsigned index, char *row, unsigned size)
     return static_cast<unsigned> (strnlen (row, size));
   }
   const uint32_t sent = core.sent, timed = core.sendsTimed;
-  snprintf (row, size, "[cpu%u] idle n=%u/%u/%u/%u ms=%llu/%llu/%llu/%llu woke t=%u i=%u d=%u n=%u | irq t=%u i=%u d=%u | ipi out=%u def=%u can=%u "
-            "ns=%llu/%llu | in awake %u/%u/%u/%u us=%llu | in idle %u/%u/%u/%u us=%llu",
+  snprintf (row, size, "[c%u] n=%u/%u/%u/%u ms=%llu/%llu/%llu/%llu w=%u/%u/%u/%u q=%u/%u/%u o=%u/%u/%u ns=%llu/%llu aw=%u/%u/%u/%u/%llu id=%u/%u/%u/%u/%llu",
             cpu, core.idlePeriods[0], core.idlePeriods[1], core.idlePeriods[2], core.idlePeriods[3],
             static_cast<unsigned long long> (core.idleTicks[0] * 1000 / hz), static_cast<unsigned long long> (core.idleTicks[1] * 1000 / hz),
             static_cast<unsigned long long> (core.idleTicks[2] * 1000 / hz), static_cast<unsigned long long> (core.idleTicks[3] * 1000 / hz),
