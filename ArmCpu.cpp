@@ -401,7 +401,8 @@ static bool gRemoteGic = false; // smp-gic=1: the boot CPU prepares a new core's
 // Group 1 non-secure, priority 0xa0, the given trigger and routed to the boot CPU during early boot (GICD_IROUTER, affinity
 // routing is on), then enabled. Once SMP bring-up completes, retargetSpisAfterSmp() spreads SPIs round-robin across online
 // P-cores (excluding the highest-numbered P-core when >= 2 exist, keeping SM8550 cpu7 Cortex-X3 clean for WindowServer),
-// unless overridden by boot-arg `armcpu-spi-cpu=0` (kill-switch: keep CPU0) or `armcpu-spi-cpu=<1..15>` (pin to one CPU).
+// unless overridden by boot-arg `armcpu-spi-cpu=0` (kill-switch: keep CPU0) or `armcpu-spi-cpu=<1..15>` (pin to one CPU), or
+// `armcpu-spi-mask=<bits>` (round-robin across the online CPUs of the mask, one bit per logical CPU).
 // During platform sleep, sleepBootWait() routes SPIs back to the boot core so wake sources fire while secondary cores are off,
 // and secondary wake restores their P-core routes once all cores return.
 // The handler runs in the primary interrupt context, before the EOI, and must clear a level source.
@@ -418,6 +419,7 @@ static uint8_t gCoreClusterType[ARMCPU_SMP_SLOTS];
 static volatile uint32_t gCoreOnlineMask = 0;
 static uint32_t gExpectedOnlineMask = 0;
 static int32_t gSpiCpuArg = -1;            // -1: auto P-core RR (excl. prime); 0: keep CPU0; 1..15: pin logical CPU
+static uint32_t gSpiMaskArg = 0;           // armcpu-spi-mask: the CPUs of the round-robin; 0: auto
 static volatile uint32_t gSmpSpiReady = 0;
 static volatile uint32_t gSpiSleepPendingRestore = 0;
 static uint32_t gSpiRrCursor = 0;
@@ -444,16 +446,22 @@ static uint64_t spiSelectAffinity (uint32_t rrIndex, uint32_t *targetMaskOut)
     if (targetMaskOut != nullptr) { *targetMaskOut = 1U << (gBootLogicalId & ARMCPU_SMP_SLOT_MASK); }
     return gBootAffinity;
   }
-  // Auto mode: collect online non-boot P-cores; when >= 2 exist, drop the highest-numbered P-core (Prime core, e.g. X3).
+  // The CPUs of the mask, or in auto mode the online non-boot P-cores; when >= 2 exist, drop the highest-numbered P-core (Prime core,
+  // e.g. X3).
   uint32_t targets[ARMCPU_SMP_SLOTS];
   unsigned count = 0;
   for (uint32_t c = 0; c < ARMCPU_SMP_SLOTS; c++) {
-    if (c == gBootLogicalId || (online & (1U << c)) == 0) { continue; }
+    if ((online & (1U << c)) == 0) { continue; }
+    if (gSpiMaskArg != 0) {
+      if ((gSpiMaskArg & (1U << c)) != 0) { targets[count++] = c; }
+      continue;
+    }
+    if (c == gBootLogicalId) { continue; }
     if (gCoreClusterType[c] == static_cast<uint8_t> (CLUSTER_TYPE_P)) {
       targets[count++] = c;
     }
   }
-  if (count >= 2) { --count; }
+  if (gSpiMaskArg == 0 && count >= 2) { --count; }
   if (count == 0) {
     if (targetMaskOut != nullptr) { *targetMaskOut = 1U << (gBootLogicalId & ARMCPU_SMP_SLOT_MASK); }
     return gBootAffinity;
@@ -703,6 +711,7 @@ bool ArmCpu::start (IOService *provider)
   gIdleLatencyNs = idleLatencyUs > 4000000U ? 4000000000U : idleLatencyUs * 1000U;
   int32_t spiCpu = -1;
   if (PE_parse_boot_argn ("armcpu-spi-cpu", &spiCpu, sizeof (spiCpu))) { gSpiCpuArg = spiCpu; }
+  PE_parse_boot_argn ("armcpu-spi-mask", &gSpiMaskArg, sizeof (gSpiMaskArg));
   uint32_t physical;
   OSData *reg = OSDynamicCast (OSData, provider->getProperty ("reg"));
   memcpy (&physical, reg->getBytesNoCopy (), sizeof (physical));
