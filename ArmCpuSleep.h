@@ -151,6 +151,19 @@ static inline uint32_t armcpu_sleep_deep_state(uint32_t configured, uint64_t res
     return configured;
 }
 
+// Whether power_state takes more than this core down. SM8550's states (kalama.dtsi idle-states) carry the core level in StateID bits 3:0
+// (0x40000004) and the shared levels above them (0x41000044 L3 off, 0x4100c344 LLCC off). Linux enters the shared ones only in
+// OS-initiated mode, chosen with PSCI_SET_SUSPEND_MODE when CPU_SUSPEND's PSCI_FEATURES answer has bit 0 (cpuidle-psci-domain.c
+// psci_pd_try_set_osi_mode, psci.c psci_set_osi_mode); without it, it stays on the core state.
+#define ARMCPU_PSCI_FN_FEATURES 0x8400000aULL
+#define ARMCPU_PSCI_FN_SET_SUSPEND_MODE 0x8400000fULL
+#define ARMCPU_PSCI_SUSPEND_MODE_PC 0u
+#define ARMCPU_PSCI_SUSPEND_MODE_OSI 1u
+#define ARMCPU_PSCI_FEATURE_OSI 1
+static inline int armcpu_sleep_state_shared(uint32_t state) {return (state & 0x0ffffff0u) != 0;}
+// The same state without its shared levels: power-down type (bit 30) and the core level.
+static inline uint32_t armcpu_sleep_state_core(uint32_t state) {return state & 0x4000000fu;}
+
 // After CPU_SUSPEND came back inline: 0 or more keeps the power_state for the next wait; an error (NOT_SUPPORTED, INVALID_PARAMETERS,
 // DENIED ...) falls back to WFI for the rest of the sleep.
 static inline uint32_t armcpu_sleep_deep_after_inline(uint32_t state, int64_t rc)
