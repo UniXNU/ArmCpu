@@ -134,6 +134,7 @@ static uint32_t gSleepPsciState = 0;
 static uint64_t gSleepResetEntry = 0;
 static int (*volatile gSleepTickSuspend) (void) = nullptr;
 static void (*volatile gSleepTickResume) (void) = nullptr;
+static int (*volatile gSleepPending) (void) = nullptr;     // armcpu_sleep_register_pending
 // Allocated only when platform-sleep-psci is set: the kernel's __DATA has a few hundred bytes left before the retained collection data.
 struct ArmcpuSleepDeepContext {
   uint32_t saved[ARMCPU_SLEEP_SPI_WORDS];
@@ -1564,6 +1565,16 @@ extern "C" int armcpu_sleep_register_deep (int (*tick_suspend) (void), void (*ti
   return 0;
 }
 
+// Asked once on the boot core, interrupts masked, the wake sources armed and the board prepared: nonzero ends the sleep before the wait.
+// It closes the window between the system's decision to sleep and here, in which a driver's handler still takes the wake source's
+// interrupt and nothing would be left pending to end the wait. Linux asks pm_wakeup_pending at the same point (suspend_enter).
+extern "C" int armcpu_sleep_register_pending (int (*pending) (void))
+{
+  if (!gSleepEnabled) { return KERN_NOT_SUPPORTED; }
+  __atomic_store_n (&gSleepPending, pending, __ATOMIC_RELEASE);
+  return 0;
+}
+
 // The deep wait's power_state at run time (UniXNU-sheng kern.unixnu_sleep_psci), as platform-sleep-psci sets it at boot; 0 turns it
 // off. Returns the state for a get, 0 for a set, -1 without platform sleep, -12 when the context cannot be allocated.
 extern "C" int armcpu_sleep_psci_control (int set, uint32_t value)
@@ -1731,7 +1742,9 @@ static void sleepBootWait (void)
   struct armcpu_sleep_storm storm = {};
   uint32_t intid = ARMCPU_SLEEP_SPURIOUS;
   enum armcpu_wake_reason reason = ArmcpuWakeNone;
-  for (;;) {
+  int (*pendingEvent) (void) = __atomic_load_n (&gSleepPending, __ATOMIC_ACQUIRE);
+  if (pendingEvent != nullptr && pendingEvent () != 0) { reason = ArmcpuWakePending; }
+  while (reason == ArmcpuWakeNone) {
     if (deepState != 0) {
       // What sleepDeepFinish needs if this call does not come back here (the core powered down and woke through the reset vector).
       memcpy (gSleepDeep->saved, saved, sizeof (saved));

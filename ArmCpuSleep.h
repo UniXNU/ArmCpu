@@ -34,7 +34,9 @@ struct armcpu_sleep_board {
 // Storm: a line kept firing after the board turned it down, and masking it left nothing to wake the system, so it woke.
 // Powerdown: the boot core's deep wait (platform-sleep-psci) lost power and came back through the reset vector; the wake source is
 // read from the distributor's pending bits afterwards.
-enum armcpu_wake_reason {ArmcpuWakeNone, ArmcpuWakeSource, ArmcpuWakeTimer, ArmcpuWakeStorm, ArmcpuWakePowerdown};
+// Pending: the board reported a wake event its driver had already taken before interrupts were masked (armcpu_sleep_register_pending), so
+// the core did not wait.
+enum armcpu_wake_reason {ArmcpuWakeNone, ArmcpuWakeSource, ArmcpuWakeTimer, ArmcpuWakeStorm, ArmcpuWakePowerdown, ArmcpuWakePending};
 
 // phase: 1 in the hook, 2 the other cores off, 3 waiting, 4 woken, 5 restored (the last one reached shows where a hang stopped).
 // masked: storming lines turned off for the rest of a sleep; ticks: board ticks; unarmed: sleeps that returned at once, nothing armed.
