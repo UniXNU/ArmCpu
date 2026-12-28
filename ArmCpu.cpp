@@ -404,7 +404,7 @@ static bool gRemoteGic = false; // smp-gic=1: the boot CPU prepares a new core's
 // and secondary wake restores their P-core routes once all cores return.
 // The handler runs in the primary interrupt context, before the EOI, and must clear a level source.
 // An SPI without a handler is counted and disabled instead of being acknowledged forever.
-#define ARMCPU_SPI_SLOTS 24
+#define ARMCPU_SPI_SLOTS 64
 struct ArmCpuSpi {uint32_t id; void (*handler) (void *); void *context; volatile uint64_t count; uint64_t targetAffinity;};
 static ArmCpuSpi gSpi[ARMCPU_SPI_SLOTS];
 static uint32_t gSpiRoutes[1024];
