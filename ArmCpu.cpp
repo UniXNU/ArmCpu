@@ -135,6 +135,7 @@ static uint64_t gSleepResetEntry = 0;
 static int (*volatile gSleepTickSuspend) (void) = nullptr;
 static void (*volatile gSleepTickResume) (void) = nullptr;
 static int (*volatile gSleepPending) (void) = nullptr;     // armcpu_sleep_register_pending
+static bool gSleepOsi = false;                             // OS-initiated mode chosen for the current deep wait
 // Allocated only when platform-sleep-psci is set: the kernel's __DATA has a few hundred bytes left before the retained collection data.
 struct ArmcpuSleepDeepContext {
   uint32_t saved[ARMCPU_SLEEP_SPI_WORDS];
@@ -145,7 +146,6 @@ struct ArmcpuSleepDeepContext {
 };
 static struct ArmcpuSleepDeepContext *gSleepDeep = nullptr;
 static volatile uint32_t gSleepDeepPending = 0;
-static bool gSleepOsi = false;                             // OS-initiated mode chosen for the current deep wait
 // Opt-in PSCI CPU_SUSPEND idle core power-down (boot-arg armcpu-psci-idle=1|2|3|4; ArmCpuPsciIdle.h).
 static bool gPsciIdleInstalled = false;
 static bool gPsciIdleHvc = false;
