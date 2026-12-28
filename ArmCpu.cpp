@@ -6,6 +6,7 @@
 #include <IOKit/IOLib.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSSymbol.h>
+#include <kern/clock.h>
 #include <libkern/libkern.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
@@ -141,7 +142,7 @@ struct ArmcpuSleepDeepContext {
 };
 static struct ArmcpuSleepDeepContext *gSleepDeep = nullptr;
 static volatile uint32_t gSleepDeepPending = 0;
-// Opt-in PSCI CPU_SUSPEND idle core power-down (boot-arg armcpu-psci-idle=1|2|3|4; ArmCpuPsciIdle.h).
+// Opt-in PSCI CPU_SUSPEND idle core power-down (boot-arg armcpu-psci-idle=1 to 5; ArmCpuPsciIdle.h).
 static bool gPsciIdleInstalled = false;
 static bool gPsciIdleHvc = false;
 static volatile uint32_t gPsciIdleMode = ARMCPU_PSCI_MODE_OFF;
@@ -181,6 +182,7 @@ class ArmCpu : public IOCPU {
   void interrupt (void);
   static void dispatch (void *target, void *, void *, int);
   static void idleNotify (cpu_id_t cpu, boolean_t enter, uint64_t *timeout);
+  static void idleTimer (void *, uint64_t *timeout);
   static boolean_t psciIdleEnter (cpu_id_t cpu, boolean_t noLocalTimer, boolean_t (*migrateLocalTimers) (void));
   static void psciIdleResume (cpu_id_t cpu);
   void restoreGicAfterPowerdown (uint64_t *rewakes);
@@ -772,6 +774,7 @@ bool ArmCpu::start (IOService *provider)
   info.cluster_type = clusterType (physical);
   info.powergate_latency = gIdleLatencyNs;
   if (gStats || gPsciIdleInstalled) { info.processor_idle = &ArmCpu::idleNotify; }
+  if (gPsciIdleInstalled) { info.idle_timer = &ArmCpu::idleTimer; }
   gBootLogicalId = logicalId & ARMCPU_SMP_SLOT_MASK;
   gCoreAffinity[logicalId & ARMCPU_SMP_SLOT_MASK] = static_cast<uint64_t> (physical) & 0xff00ffffffULL;
   gCoreClusterType[logicalId & ARMCPU_SMP_SLOT_MASK] = static_cast<uint8_t> (info.cluster_type);
@@ -830,6 +833,7 @@ bool ArmCpu::finishSecondary (void)
   info.cluster_type = clusterType (static_cast<uint32_t> (affinity));
   info.powergate_latency = gIdleLatencyNs;
   if (gStats || gPsciIdleInstalled) { info.processor_idle = &ArmCpu::idleNotify; }
+  if (gPsciIdleInstalled) { info.idle_timer = &ArmCpu::idleTimer; }
   gCoreAffinity[logicalId & ARMCPU_SMP_SLOT_MASK] = affinity & 0xff00ffffffULL;
   gCoreClusterType[logicalId & ARMCPU_SMP_SLOT_MASK] = static_cast<uint8_t> (info.cluster_type);
   __atomic_fetch_or (&gCoreSeen, 1U << (logicalId & ARMCPU_SMP_SLOT_MASK), __ATOMIC_RELEASE);
@@ -1044,21 +1048,61 @@ void ArmCpu::dispatch (void *target, void *, void *, int)
   static_cast<ArmCpu *> (target)->interrupt ();
 }
 
-// The kernel's idle callback (registered with diag=1 only): called with interrupts masked right before a core's WFI and right after
-// it. An idle period that follows one with no interrupt taken in between means the earlier WFI returned without an interrupt for
-// this core. The idle timeout is left alone.
-void ArmCpu::idleNotify (cpu_id_t cpu, boolean_t enter, uint64_t *)
+// Counter ticks in microseconds, without an overflow at long uptimes.
+static uint64_t ticksUs (uint64_t ticks)
+{
+  return ticks / gCounterHz * 1000000ULL + ticks % gCounterHz * 1000000ULL / gCounterHz;
+}
+
+// Microseconds to this core's next timer interrupt; the timer is one per core and holds the next deadline of the kernel.
+static uint64_t timerLeftUs (void)
+{
+  uint64_t control, deadline;
+  __asm__ volatile ("mrs %0, cntv_ctl_el0\n\tmrs %1, cntv_cval_el0" : "=r" (control), "=r" (deadline));
+  if ((control & 3U) != 1U) { return UINT64_MAX; }
+  const uint64_t now = counter ();
+  return deadline > now ? ticksUs (deadline - now) : 0;
+}
+
+// The idle selection of mode 5 on idle entry; the kernel's idle timer ends a WFI that has to choose again (ArmCpuPsciIdle.h).
+static void psciLpmEnter (armcpu_psci_core &pc, uint64_t now, uint64_t *timeout)
+{
+  if (pc.lpm_known == 0) {
+    uint64_t midr;
+    __asm__ volatile ("mrs %0, midr_el1" : "=r" (midr));
+    pc.lpm_known = armcpu_lpm_state_for (static_cast<uint32_t> (midr >> 4) & 0xfffU, &pc.lpm_state) ? 1 : 2;
+  }
+  if (pc.lpm_known != 1) { return; }
+  const uint64_t us = armcpu_lpm_enter (&pc.lpm, &pc.lpm_state, ticksUs (now), timerLeftUs ());
+  if (us != 0 && timeout != nullptr) { nanoseconds_to_absolutetime (us * 1000ULL, timeout); }
+}
+
+// The kernel calls this when the idle timer set by idleNotify expires; the core then goes through idleNotify again.
+void ArmCpu::idleTimer (void *, uint64_t *)
+{
+}
+
+// The kernel's idle callback (registered with diag=1 or armcpu-psci-idle): called with interrupts masked right before a core's WFI
+// and right after it. An idle period that follows one with no interrupt taken in between means the earlier WFI returned without an
+// interrupt for this core.
+void ArmCpu::idleNotify (cpu_id_t cpu, boolean_t enter, uint64_t *timeout)
 {
   const uint32_t id = static_cast<ArmCpu *> (cpu)->logicalId & ARMCPU_SMP_SLOT_MASK;
   ArmCpuCoreStats &core = gCore[id];
   const uint64_t now = counter ();
+  const bool lpm = gPsciIdleInstalled && gPsciCore != nullptr && gCounterHz != 0 && id != gBootLogicalId &&
+                   __atomic_load_n (&gPsciIdleMode, __ATOMIC_ACQUIRE) == ARMCPU_PSCI_MODE_LPM;
   if (enter) {
+    if (lpm) { psciLpmEnter (gPsciCore[id], now, timeout); }
     if (gStats && core.wakeOpen != 0) { core.wakeOpen = 0; core.wokenBy[3] = core.wokenBy[3] + 1; }
     core.idleSince = now;
     return;
   }
   if (core.idleSince == 0) { return; }
   const uint64_t ticks = now - core.idleSince;
+  if (lpm && gPsciCore[id].lpm_known == 1) {
+    armcpu_lpm_exit (&gPsciCore[id].lpm, &gPsciCore[id].lpm_state, ticksUs (now));
+  }
   if (gPsciIdleInstalled && gPsciCore != nullptr && gCounterHz != 0) {
     armcpu_psci_record_exit (&gPsciCore[id], ticks * 1000000ULL / gCounterHz);
   }
@@ -1209,7 +1253,7 @@ boolean_t ArmCpu::psciIdleEnter (cpu_id_t cpu, boolean_t noLocalTimer, boolean_t
         (mode != ARMCPU_PSCI_MODE_CANARY || id == ARMCPU_PSCI_CANARY_CPU) &&
         (mode != ARMCPU_PSCI_MODE_PARKED || (parkedMask & (1U << id)) != 0);
     if (mode != 0 && eligibleCore && ready && !sleeping &&
-        (panelOff || (mode == ARMCPU_PSCI_MODE_ADAPTIVE && !activeGpu))) {
+        (panelOff || mode == ARMCPU_PSCI_MODE_LPM || (mode == ARMCPU_PSCI_MODE_ADAPTIVE && !activeGpu))) {
       pc.skip_short = pc.skip_short + 1;
     }
     return FALSE;
@@ -1231,6 +1275,7 @@ boolean_t ArmCpu::psciIdleEnter (cpu_id_t cpu, boolean_t noLocalTimer, boolean_t
     return FALSE;
   }
   pc.attempts = pc.attempts + 1;
+  pc.lpm.entered = 1;
   const int64_t rc = psciCall (gPsciIdleHvc, ARMCPU_PSCI_FN_CPU_SUSPEND, ARMCPU_PSCI_STATE_POWERDOWN, gPsciResetEntry, 0);
   // Reached only if firmware returned inline (pending wake IRQ, downgraded standby, or error).
   armcpu_psci_note_inline (&pc, static_cast<int32_t> (rc));
@@ -1393,6 +1438,9 @@ void ArmCpu::signalCPU (IOCPU *target)
   uint64_t sgi = ((aff & 0xff00000000ULL) << 16) | ((aff & 0xff0000) << 16) |
                  ((aff & 0xff00) << 8) | (1ULL << (aff & 0xff));
   __atomic_fetch_add (&armcpu_ipi_sent, 1, __ATOMIC_RELAXED);
+  if (gPsciIdleInstalled && peer != this && gCounterHz != 0 && __atomic_load_n (&gPsciIdleMode, __ATOMIC_ACQUIRE) == ARMCPU_PSCI_MODE_LPM) {
+    armcpu_lpm_note_ipi (&gPsciCore[peer->logicalId & ARMCPU_SMP_SLOT_MASK].lpm, ticksUs (counter ()));
+  }
   // The kernel's cpu_signal path calls this on the sending core with interrupts masked, so that core's statistics need no lock and
   // nothing runs between the two counter reads. The start-up IPI a core sends itself from initCPU is counted but neither stamped
   // nor timed: the core takes it only when it first unmasks interrupts, which is not a cross-core delay, and on the boot core
@@ -2047,7 +2095,7 @@ extern "C" unsigned armcpu_stats_row (unsigned index, char *row, unsigned size)
     return static_cast<unsigned> (strnlen (row, size));
   }
   if (index == 1) {
-    uint64_t att = 0, pd = 0, inl = 0, err = 0, mig = 0, skt = 0, sks = 0, gicr = 0;
+    uint64_t att = 0, pd = 0, inl = 0, err = 0, mig = 0, skt = 0, sks = 0, gicr = 0, lpm[4] = {};
     uint64_t pdCpu[ARMCPU_SMP_SLOTS] = {};
     uint64_t dbgWakes = 0, dbgTimeouts = 0, dbgSkips = 0, dbgMost = 0;
     int32_t lastErr = 0;
@@ -2066,6 +2114,10 @@ extern "C" unsigned armcpu_stats_row (unsigned index, char *row, unsigned size)
         mig += gPsciCore[c].migrated;
         skt += gPsciCore[c].skip_timer;
         sks += gPsciCore[c].skip_short;
+        lpm[0] += gPsciCore[c].lpm.periods;
+        lpm[1] += gPsciCore[c].lpm.busy;
+        lpm[2] += gPsciCore[c].lpm.residency;
+        lpm[3] += gPsciCore[c].lpm.predicted;
         gicr += gPsciCore[c].gicr_rewakes;
         if (gPsciCore[c].last_err != 0) { lastErr = gPsciCore[c].last_err; }
       }
@@ -2094,6 +2146,12 @@ extern "C" unsigned armcpu_stats_row (unsigned index, char *row, unsigned size)
                 static_cast<unsigned long long> (dbgWakes), static_cast<unsigned long long> (dbgTimeouts),
                 static_cast<unsigned long long> (dbgSkips),
                 static_cast<unsigned long long> (gCounterHz != 0 ? dbgMost * 1000000ULL / gCounterHz : 0));
+    }
+    n = static_cast<unsigned> (strnlen (row, size));
+    if (lpm[0] != 0 && n + 1 < size) {
+      snprintf (row + n, size - n, " | lpm n=%llu busy=%llu timer=%llu pred=%llu", static_cast<unsigned long long> (lpm[0]),
+                static_cast<unsigned long long> (lpm[1]), static_cast<unsigned long long> (lpm[2]),
+                static_cast<unsigned long long> (lpm[3]));
     }
     return static_cast<unsigned> (strnlen (row, size));
   }
