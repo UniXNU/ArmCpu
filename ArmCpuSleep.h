@@ -34,7 +34,9 @@ struct armcpu_sleep_board {
 // Storm: a line kept firing after the board turned it down, and masking it left nothing to wake the system, so it woke.
 // Powerdown: the boot core's deep wait (platform-sleep-psci) lost power and came back through the reset vector; the wake source is
 // read from the distributor's pending bits afterwards.
-enum armcpu_wake_reason {ArmcpuWakeNone, ArmcpuWakeSource, ArmcpuWakeTimer, ArmcpuWakeStorm, ArmcpuWakePowerdown};
+// Pending: the board reported a wake event its driver had already taken before interrupts were masked (armcpu_sleep_register_pending), so
+// the core did not wait.
+enum armcpu_wake_reason {ArmcpuWakeNone, ArmcpuWakeSource, ArmcpuWakeTimer, ArmcpuWakeStorm, ArmcpuWakePowerdown, ArmcpuWakePending};
 
 // phase: 1 in the hook, 2 the other cores off, 3 waiting, 4 woken, 5 restored (the last one reached shows where a hang stopped).
 // masked: storming lines turned off for the rest of a sleep; ticks: board ticks; unarmed: sleeps that returned at once, nothing armed.
@@ -150,6 +152,19 @@ static inline uint32_t armcpu_sleep_deep_state(uint32_t configured, uint64_t res
     if (board_tick && !tick_suspended) return 0;
     return configured;
 }
+
+// Whether power_state takes more than this core down. SM8550's states (kalama.dtsi idle-states) carry the core level in StateID bits 3:0
+// (0x40000004) and the shared levels above them (0x41000044 L3 off, 0x4100c344 LLCC off). Linux enters the shared ones only in
+// OS-initiated mode, chosen with PSCI_SET_SUSPEND_MODE when CPU_SUSPEND's PSCI_FEATURES answer has bit 0 (cpuidle-psci-domain.c
+// psci_pd_try_set_osi_mode, psci.c psci_set_osi_mode); without it, it stays on the core state.
+#define ARMCPU_PSCI_FN_FEATURES 0x8400000aULL
+#define ARMCPU_PSCI_FN_SET_SUSPEND_MODE 0x8400000fULL
+#define ARMCPU_PSCI_SUSPEND_MODE_PC 0u
+#define ARMCPU_PSCI_SUSPEND_MODE_OSI 1u
+#define ARMCPU_PSCI_FEATURE_OSI 1
+static inline int armcpu_sleep_state_shared(uint32_t state) {return (state & 0x0ffffff0u) != 0;}
+// The same state without its shared levels: power-down type (bit 30) and the core level.
+static inline uint32_t armcpu_sleep_state_core(uint32_t state) {return state & 0x4000000fu;}
 
 // After CPU_SUSPEND came back inline: 0 or more keeps the power_state for the next wait; an error (NOT_SUPPORTED, INVALID_PARAMETERS,
 // DENIED ...) falls back to WFI for the rest of the sleep.

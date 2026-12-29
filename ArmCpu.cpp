@@ -68,6 +68,9 @@ volatile int32_t armcpu_psci[4];
 volatile struct armcpu_sleep_stats armcpu_sleep_stats;
 volatile int32_t armcpu_sleep_last_cpu_off_rc = 0;
 volatile uint32_t armcpu_sleep_deep[ARMCPU_SLEEP_DEEP_SLOTS];
+// The answer of the last PSCI_SET_SUSPEND_MODE(OS-initiated) before a deep wait in a shared state; -1 when the firmware does not offer
+// the mode, 1 when none was asked for.
+volatile int32_t armcpu_sleep_osi_rc = 1;
 }
 // The board XNU patch's hook in ml_arm_sleep (osfmk/arm64/cpu.c): called on each core on its way to sleep, the boot core last.
 extern "C" void (*arm64_platform_sleep_hook) (boolean_t boot_cpu) __attribute__((weak_import));
@@ -124,7 +127,7 @@ static uint32_t gIdleLatencyNs = 0;
 // Platform sleep (see the functions above ArmCpu::enableCPUTimeBase).
 static bool gSleepEnabled = false;                         // platform-sleep=1
 static bool gSleepHvc = false;                             // the PSCI conduit, from /psci
-static uint32_t gSleepWakeAfterS = 0;                      // platform-sleep-wake-after=<seconds>; 0 none
+static volatile uint32_t gSleepWakeAfterS = 0;             // platform-sleep-wake-after=<seconds>, armcpu_sleep_wake_after; 0 none
 static const struct armcpu_sleep_board *volatile gSleepBoard = nullptr;
 // Deep platform sleep (ArmCpuSleep.h, platform-sleep-psci=<power_state>): the power_state, the reset entry it resumes through, the
 // board's tick suspend/resume (armcpu_sleep_register_deep), and what the wait leaves for sleepDeepFinish when the core loses power.
@@ -132,6 +135,8 @@ static uint32_t gSleepPsciState = 0;
 static uint64_t gSleepResetEntry = 0;
 static int (*volatile gSleepTickSuspend) (void) = nullptr;
 static void (*volatile gSleepTickResume) (void) = nullptr;
+static int (*volatile gSleepPending) (void) = nullptr;     // armcpu_sleep_register_pending
+static bool gSleepOsi = false;                             // OS-initiated mode chosen for the current deep wait
 // Allocated only when platform-sleep-psci is set: the kernel's __DATA has a few hundred bytes left before the retained collection data.
 struct ArmcpuSleepDeepContext {
   uint32_t saved[ARMCPU_SLEEP_SPI_WORDS];
@@ -1617,6 +1622,16 @@ extern "C" int armcpu_sleep_register_deep (int (*tick_suspend) (void), void (*ti
   return 0;
 }
 
+// Asked once on the boot core, interrupts masked, the wake sources armed and the board prepared: nonzero ends the sleep before the wait.
+// It closes the window between the system's decision to sleep and here, in which a driver's handler still takes the wake source's
+// interrupt and nothing would be left pending to end the wait. Linux asks pm_wakeup_pending at the same point (suspend_enter).
+extern "C" int armcpu_sleep_register_pending (int (*pending) (void))
+{
+  if (!gSleepEnabled) { return KERN_NOT_SUPPORTED; }
+  __atomic_store_n (&gSleepPending, pending, __ATOMIC_RELEASE);
+  return 0;
+}
+
 // The deep wait's power_state at run time (UniXNU-sheng kern.unixnu_sleep_psci), as platform-sleep-psci sets it at boot; 0 turns it
 // off. Returns the state for a get, 0 for a set, -1 without platform sleep, -12 when the context cannot be allocated.
 extern "C" int armcpu_sleep_psci_control (int set, uint32_t value)
@@ -1635,6 +1650,37 @@ extern "C" int armcpu_sleep_psci_control (int set, uint32_t value)
   __atomic_store_n (&gSleepPsciState, value, __ATOMIC_RELEASE);
   armcpu_sleep_deep[ArmcpuDeepState] = value;
   return 0;
+}
+
+// The wake-after time at run time, as platform-sleep-wake-after sets it at boot: the next sleeps end after this many seconds when nothing
+// else ends them, 0 for no limit. Returns the previous value, -1 without platform sleep.
+extern "C" int armcpu_sleep_wake_after (uint32_t seconds)
+{
+  if (!gSleepEnabled || seconds > 0x7fffffffU) { return -1; }
+  return static_cast<int> (__atomic_exchange_n (&gSleepWakeAfterS, seconds, __ATOMIC_ACQ_REL));
+}
+
+// Before a deep wait: a shared state needs OS-initiated mode; without it the wait uses the core state. The other cores are off.
+static uint32_t sleepEnterMode (uint32_t state)
+{
+  armcpu_sleep_osi_rc = 1;
+  if (state == 0 || !armcpu_sleep_state_shared (state)) { return state; }
+  const int32_t features = static_cast<int32_t> (psciCall (gSleepHvc, ARMCPU_PSCI_FN_FEATURES, ARMCPU_PSCI_FN_CPU_SUSPEND, 0, 0));
+  int32_t rc = -1;
+  if (features >= 0 && (features & ARMCPU_PSCI_FEATURE_OSI) != 0) {
+    rc = static_cast<int32_t> (psciCall (gSleepHvc, ARMCPU_PSCI_FN_SET_SUSPEND_MODE, ARMCPU_PSCI_SUSPEND_MODE_OSI, 0, 0));
+  }
+  armcpu_sleep_osi_rc = rc;
+  if (rc != 0) { return armcpu_sleep_state_core (state); }
+  gSleepOsi = true;
+  return state;
+}
+
+static void sleepLeaveMode (void)
+{
+  if (!gSleepOsi) { return; }
+  gSleepOsi = false;
+  (void)psciCall (gSleepHvc, ARMCPU_PSCI_FN_SET_SUSPEND_MODE, ARMCPU_PSCI_SUSPEND_MODE_PC, 0, 0);
 }
 
 static void cleanToMemory (const void *start, size_t length);
@@ -1706,7 +1752,7 @@ static void sleepBootWait (void)
   for (unsigned w = 1; w < words; w++) { saved[w] = read32 (gDist, 0x100 + 4 * w); }
   armcpu_sleep_keep (saved, board != nullptr ? board->wake_spis : nullptr, board != nullptr ? board->wake_spi_count : 0, keep);
   const uint64_t start = counter ();
-  const uint64_t wakeAt = armcpu_sleep_deadline (start, gSleepWakeAfterS, gCounterHz);
+  const uint64_t wakeAt = armcpu_sleep_deadline (start, __atomic_load_n (&gSleepWakeAfterS, __ATOMIC_ACQUIRE), gCounterHz);
   if (!armcpu_sleep_armed (keep) && wakeAt == ARMCPU_SLEEP_NEVER) {
     st.unarmed = st.unarmed + 1;
     st.last_reason = ArmcpuWakeNone;
@@ -1726,6 +1772,7 @@ static void sleepBootWait (void)
     }
     deepState = armcpu_sleep_deep_state (gSleepPsciState, gSleepResetEntry, tickTicks != 0 ? 1 : 0, tickSuspended ? 1 : 0);
     if (deepState == 0) { armcpu_sleep_deep[ArmcpuDeepTickRefused] = armcpu_sleep_deep[ArmcpuDeepTickRefused] + 1; }
+    deepState = sleepEnterMode (deepState);
     cleanToMemory (LowResetVectorBase, 0x10000);
     cleanToMemory (ResetHandlerData, 0x1000);
     cleanToMemory (const_boot_args, 0x1000);
@@ -1752,7 +1799,9 @@ static void sleepBootWait (void)
   struct armcpu_sleep_storm storm = {};
   uint32_t intid = ARMCPU_SLEEP_SPURIOUS;
   enum armcpu_wake_reason reason = ArmcpuWakeNone;
-  for (;;) {
+  int (*pendingEvent) (void) = __atomic_load_n (&gSleepPending, __ATOMIC_ACQUIRE);
+  if (pendingEvent != nullptr && pendingEvent () != 0) { reason = ArmcpuWakePending; }
+  while (reason == ArmcpuWakeNone) {
     if (deepState != 0) {
       // What sleepDeepFinish needs if this call does not come back here (the core powered down and woke through the reset vector).
       memcpy (gSleepDeep->saved, saved, sizeof (saved));
@@ -1820,6 +1869,7 @@ static void sleepBootWait (void)
     break;
   }
   st.phase = 4;
+  sleepLeaveMode ();
   value = 0;
   __asm__ volatile ("msr icc_igrpen1_el1, %0\n\tdsb sy\n\tisb" :: "r" (value) : "memory");
   sleepArmTimer (ARMCPU_SLEEP_NEVER);
@@ -1845,6 +1895,7 @@ void ArmCpu::sleepDeepFinish (void)
   volatile struct armcpu_sleep_stats &st = armcpu_sleep_stats;
   const struct armcpu_sleep_board *board = __atomic_load_n (&gSleepBoard, __ATOMIC_ACQUIRE);
   st.phase = 4;
+  sleepLeaveMode ();
   armcpu_sleep_deep[ArmcpuDeepPowerdowns] = armcpu_sleep_deep[ArmcpuDeepPowerdowns] + 1;
   sleepArmTimer (ARMCPU_SLEEP_NEVER);
   const unsigned words = gSleepDeep->words < ARMCPU_SLEEP_SPI_WORDS ? gSleepDeep->words : ARMCPU_SLEEP_SPI_WORDS;
