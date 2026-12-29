@@ -119,8 +119,8 @@ static inline uint64_t armcpu_lpm_deviation(const uint32_t *samples, uint64_t sl
         mean /= used;
         for (uint32_t i = 0u; i < ARMCPU_LPM_SAMPLES; ++i) {
             if (samples[i] > limit) continue;
-            const int64_t d = (int64_t)samples[i] - (int64_t)mean;
-            spread += (uint64_t)(d * d);
+            const uint64_t d = samples[i] > mean ? samples[i] - mean : mean - samples[i];
+            spread += d * d;
         }
         const uint32_t dev = armcpu_lpm_sqrt(spread / used);
         if ((mean > (uint64_t)dev * 6u && used >= ARMCPU_LPM_SAMPLES - 1u) || dev <= ARMCPU_LPM_REF_STDDEV_US) {
