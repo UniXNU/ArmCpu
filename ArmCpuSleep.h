@@ -158,4 +158,18 @@ static inline uint32_t armcpu_sleep_deep_after_inline(uint32_t state, int64_t rc
     return rc < 0 ? 0u : state;
 }
 
+// Whether GICD_CTLR indicates Group 1 Non-Secure enable (bit 1) or Affinity Routing Non-Secure (bit 4) was lost across a cluster
+// power-down and distributor state must be restored from the pre-sleep snapshot.
+static inline int armcpu_sleep_gicd_needs_restore(uint32_t gicd_ctlr)
+{
+    return (gicd_ctlr & 0x12u) != 0x12u;
+}
+
+// Whether GICD_CTLR.DS (bit 6) is set, indicating single-security-state GICv3 where the boot core puts its redistributor to sleep
+// (GICR_WAKER.ProcessorSleep = 1) before invoking PSCI CPU_SUSPEND for cluster power collapse.
+static inline int armcpu_sleep_gic_ds(uint32_t gicd_ctlr)
+{
+    return (gicd_ctlr & (1u << 6)) != 0u;
+}
+
 #endif
