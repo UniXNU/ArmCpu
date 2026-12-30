@@ -67,6 +67,8 @@ volatile int32_t armcpu_psci[4];
 volatile struct armcpu_sleep_stats armcpu_sleep_stats;
 volatile int32_t armcpu_sleep_last_cpu_off_rc = 0;
 volatile uint32_t armcpu_sleep_deep[ARMCPU_SLEEP_DEEP_SLOTS];
+volatile uint32_t armcpu_sleep_deep_gicd[2];   // [0] GICD_CTLR read after power-down, [1] distributor restore count
+volatile int32_t armcpu_psci_osi[3];           // [0] active OSI mode (0/1), [1] last PSCI_SET_SUSPEND_MODE rc, [2] call count
 }
 // The board XNU patch's hook in ml_arm_sleep (osfmk/arm64/cpu.c): called on each core on its way to sleep, the boot core last.
 extern "C" void (*arm64_platform_sleep_hook) (boolean_t boot_cpu) __attribute__((weak_import));
@@ -128,6 +130,8 @@ static const struct armcpu_sleep_board *volatile gSleepBoard = nullptr;
 // Deep platform sleep (ArmCpuSleep.h, platform-sleep-psci=<power_state>): the power_state, the reset entry it resumes through, the
 // board's tick suspend/resume (armcpu_sleep_register_deep), and what the wait leaves for sleepDeepFinish when the core loses power.
 static uint32_t gSleepPsciState = 0;
+static volatile uint32_t gSleepPsciOsiWant = 0;
+static uintptr_t gBootRedist = 0;
 static uint64_t gSleepResetEntry = 0;
 static int (*volatile gSleepTickSuspend) (void) = nullptr;
 static void (*volatile gSleepTickResume) (void) = nullptr;
@@ -135,6 +139,13 @@ static void (*volatile gSleepTickResume) (void) = nullptr;
 struct ArmcpuSleepDeepContext {
   uint32_t saved[ARMCPU_SLEEP_SPI_WORDS];
   uint32_t keep[ARMCPU_SLEEP_SPI_WORDS];
+  uint32_t gicd_ctlr;
+  uint32_t igroupr[ARMCPU_SLEEP_SPI_WORDS];
+  uint32_t icfgr[ARMCPU_SLEEP_SPI_WORDS * 2];
+  uint32_t ipriorityr[ARMCPU_SLEEP_SPI_WORDS * 8];
+  uint32_t irouter_ids[32];
+  uint64_t irouter[32];
+  uint32_t irouter_count;
   unsigned words;
   uint64_t start;
   bool tickSuspended;
@@ -360,6 +371,30 @@ static bool waitClear (uintptr_t base, unsigned offset, uint32_t mask)
       return false;
     }
   }
+  return true;
+}
+
+static bool waitSet (uintptr_t base, unsigned offset, uint32_t mask)
+{
+  uint64_t frequency;
+  __asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (frequency));
+  uint64_t started = counter ();
+  for (unsigned polls = 0; (read32 (base, offset) & mask) == 0; ++polls) {
+    if (polls > 100000 && counter () - started > frequency) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool suspendBootGicForPowerdown (uintptr_t distAddr, uintptr_t redistAddr)
+{
+  if (distAddr == 0 || redistAddr == 0 || !armcpu_sleep_gic_ds (read32 (distAddr, 0))) { return false; }
+  uint64_t zero = 0;
+  __asm__ volatile ("msr icc_igrpen1_el1, %0\n\tdsb sy\n\tisb" :: "r" (zero) : "memory");
+  write32 (redistAddr, 0x14, read32 (redistAddr, 0x14) | 2U);
+  __asm__ volatile ("dsb sy" ::: "memory");
+  (void)waitSet (redistAddr, 0x14, 4U);
   return true;
 }
 
@@ -661,6 +696,7 @@ void ArmCpu::enableGic (void)
   value = 1;
   __asm__ volatile ("msr icc_igrpen1_el1, %0\n\tdsb sy\n\tisb" :: "r" (value) : "memory");
   if (!secondary) {
+    gBootRedist = redist;
     uint64_t pmr, ig, sre;
     __asm__ volatile ("mrs %0, icc_pmr_el1" : "=r" (pmr));
     __asm__ volatile ("mrs %0, icc_igrpen1_el1" : "=r" (ig));
@@ -1580,6 +1616,50 @@ extern "C" int armcpu_sleep_psci_control (int set, uint32_t value)
   return 0;
 }
 
+static void queryPsciCapabilitiesOnce (bool hvc)
+{
+  static volatile uint32_t asked = 0;
+  if (__atomic_exchange_n (&asked, 1U, __ATOMIC_ACQ_REL) != 0) { return; }
+  // What the firmware offers for idle and suspend. These calls change no state: PSCI_VERSION, then from PSCI 1.0 on PSCI_FEATURES
+  // of the SMC64 CPU_SUSPEND and of PSCI_SET_SUSPEND_MODE.
+  const int32_t version = static_cast<int32_t> (psciCall (hvc, 0x84000000ULL, 0, 0, 0));
+  armcpu_psci[1] = version;
+  armcpu_psci[0] = 1;
+  if (version >= 0x10000) {
+    armcpu_psci[2] = static_cast<int32_t> (psciCall (hvc, 0x8400000aULL, 0xc4000001ULL, 0, 0));
+    armcpu_psci[3] = static_cast<int32_t> (psciCall (hvc, 0x8400000aULL, 0x8400000fULL, 0, 0));
+    armcpu_psci[0] = 2;
+  }
+}
+
+extern "C" int armcpu_psci_osi_control (int set, int value)
+{
+  if (!gSleepEnabled && !gPsciIdleInstalled) { return -1; }
+  const bool hvc = gSleepEnabled ? gSleepHvc : gPsciIdleHvc;
+  queryPsciCapabilitiesOnce (hvc);
+  if (!set) { return armcpu_psci_osi[0]; }
+  if (value != 0 && value != 1) { return -2; }
+  __atomic_store_n (&gSleepPsciOsiWant, static_cast<uint32_t> (value), __ATOMIC_RELEASE);
+  if (armcpu_psci[1] < 0x10000 || (armcpu_psci[2] & 1) == 0 || armcpu_psci[3] != 0) {
+    armcpu_psci_osi[1] = -1;
+    return -1;
+  }
+  const int64_t rc = psciCall (hvc, 0x8400000fULL, static_cast<uint64_t> (value), 0, 0);
+  armcpu_psci_osi[1] = static_cast<int32_t> (rc);
+  armcpu_psci_osi[2] = armcpu_psci_osi[2] + 1;
+  if (rc == 0) { armcpu_psci_osi[0] = value; }
+  return rc == 0 ? 0 : static_cast<int> (rc);
+}
+
+extern "C" int armcpu_sleep_wake_after_control (int set, uint32_t seconds)
+{
+  if (!gSleepEnabled) { return -1; }
+  if (!set) { return static_cast<int> (__atomic_load_n (&gSleepWakeAfterS, __ATOMIC_ACQUIRE)); }
+  if (seconds > 3600U) { return -2; }
+  __atomic_store_n (&gSleepWakeAfterS, seconds, __ATOMIC_RELEASE);
+  return 0;
+}
+
 static void cleanToMemory (const void *start, size_t length);
 
 static void sleepCoreOff (void)
@@ -1697,18 +1777,70 @@ static void sleepBootWait (void)
   enum armcpu_wake_reason reason = ArmcpuWakeNone;
   for (;;) {
     if (deepState != 0) {
+      // Wait briefly for secondary cores to reach PSCI OFF before issuing cluster CPU_SUSPEND.
+      const uint32_t seenMask = __atomic_load_n (&gCoreSeen, __ATOMIC_ACQUIRE);
+      if (gCounterHz != 0) {
+        const uint64_t waitEnd = counter () + gCounterHz / 20ULL;   // up to 50 ms
+        for (;;) {
+          bool allOff = true;
+          for (uint32_t c = 0; c < ARMCPU_SMP_SLOTS; c++) {
+            if (c == gBootLogicalId || (seenMask & (1U << c)) == 0) { continue; }
+            if (psciCall (gSleepHvc, 0xc4000004ULL, gCoreAffinity[c], 0, 0) != 1) {
+              allOff = false;
+              break;
+            }
+          }
+          if (allOff || counter () >= waitEnd) { break; }
+        }
+      }
+      // Retry OSI suspend-mode switch here while all secondary cores are down.
+      const uint32_t osiWant = __atomic_load_n (&gSleepPsciOsiWant, __ATOMIC_ACQUIRE);
+      if (osiWant != static_cast<uint32_t> (armcpu_psci_osi[0]) &&
+          armcpu_psci[1] >= 0x10000 && (armcpu_psci[2] & 1) != 0 && armcpu_psci[3] == 0) {
+        const int64_t osiRc = psciCall (gSleepHvc, 0x8400000fULL, static_cast<uint64_t> (osiWant), 0, 0);
+        armcpu_psci_osi[1] = static_cast<int32_t> (osiRc);
+        armcpu_psci_osi[2] = armcpu_psci_osi[2] + 1;
+        if (osiRc == 0) { armcpu_psci_osi[0] = static_cast<int32_t> (osiWant); }
+      }
       // What sleepDeepFinish needs if this call does not come back here (the core powered down and woke through the reset vector).
       memcpy (gSleepDeep->saved, saved, sizeof (saved));
       memcpy (gSleepDeep->keep, keep, sizeof (keep));
+      gSleepDeep->gicd_ctlr = read32 (gDist, 0);
+      for (unsigned w = 1; w < words; w++) { gSleepDeep->igroupr[w] = read32 (gDist, 0x80 + 4 * w); }
+      for (unsigned w = 2; w < words * 2; w++) { gSleepDeep->icfgr[w] = read32 (gDist, 0xc00 + 4 * w); }
+      for (unsigned w = 8; w < words * 8; w++) { gSleepDeep->ipriorityr[w] = read32 (gDist, 0x400 + 4 * w); }
+      const uint32_t usedSpi = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
+      uint32_t rcCount = 0;
+      for (uint32_t slot = 0; slot < usedSpi && rcCount < 32U; slot++) {
+        const uint32_t sid = gSpi[slot].id;
+        bool dup = false;
+        for (uint32_t p = 0; p < rcCount; p++) { if (gSleepDeep->irouter_ids[p] == sid) { dup = true; break; } }
+        if (!dup && sid >= 32 && sid < 1020) {
+          gSleepDeep->irouter_ids[rcCount] = sid;
+          gSleepDeep->irouter[rcCount] = read64 (gDist, 0x6000 + 8 * sid);
+          rcCount++;
+        }
+      }
+      gSleepDeep->irouter_count = rcCount;
       gSleepDeep->words = words;
       gSleepDeep->start = start;
       gSleepDeep->tickSuspended = tickSuspended;
       __atomic_store_n (&gSleepDeepPending, 1U, __ATOMIC_RELEASE);
       armcpu_sleep_deep[ArmcpuDeepAttempts] = armcpu_sleep_deep[ArmcpuDeepAttempts] + 1;
+      cleanToMemory (&gSleepDeep, sizeof (gSleepDeep));
       cleanToMemory (gSleepDeep, sizeof (*gSleepDeep));
       cleanToMemory (const_cast<const uint32_t *> (&gSleepDeepPending), sizeof (gSleepDeepPending));
       cleanToMemory (const_cast<const uint32_t *> (armcpu_sleep_deep), sizeof (armcpu_sleep_deep));
+      const bool didDeepGicSleep = suspendBootGicForPowerdown (gDist, gBootRedist);
       const int64_t rc = psciCall (gSleepHvc, ARMCPU_PSCI_FN_CPU_SUSPEND, deepState, gSleepResetEntry, 0);
+      if (didDeepGicSleep) {
+        if (gBootRedist != 0 && (read32 (gBootRedist, 0x14) & 6U) != 0) {
+          write32 (gBootRedist, 0x14, read32 (gBootRedist, 0x14) & ~2U);
+          (void)waitClear (gBootRedist, 0x14, 4U);
+        }
+        uint64_t gval = 1;
+        __asm__ volatile ("msr icc_igrpen1_el1, %0\n\tdsb sy\n\tisb" :: "r" (gval) : "memory");
+      }
       __atomic_store_n (&gSleepDeepPending, 0U, __ATOMIC_RELEASE);
       armcpu_sleep_deep[ArmcpuDeepInline] = armcpu_sleep_deep[ArmcpuDeepInline] + 1;
       armcpu_sleep_deep[ArmcpuDeepLastRc] = static_cast<uint32_t> (rc);
@@ -1791,6 +1923,24 @@ void ArmCpu::sleepDeepFinish (void)
   armcpu_sleep_deep[ArmcpuDeepPowerdowns] = armcpu_sleep_deep[ArmcpuDeepPowerdowns] + 1;
   sleepArmTimer (ARMCPU_SLEEP_NEVER);
   const unsigned words = gSleepDeep->words < ARMCPU_SLEEP_SPI_WORDS ? gSleepDeep->words : ARMCPU_SLEEP_SPI_WORDS;
+  const uint32_t ctlrAfter = read32 (gDist, 0);
+  armcpu_sleep_deep_gicd[0] = ctlrAfter;
+  if (armcpu_sleep_gicd_needs_restore (ctlrAfter)) {
+    armcpu_sleep_deep_gicd[1] = armcpu_sleep_deep_gicd[1] + 1;
+    write32 (gDist, 0, 0x10U);
+    (void)waitClear (gDist, 0, 1U << 31);
+    for (unsigned w = 1; w < words; w++) { write32 (gDist, 0x180 + 4 * w, 0xffffffff); }
+    (void)waitClear (gDist, 0, 1U << 31);
+    for (unsigned w = 1; w < words; w++) { write32 (gDist, 0x80 + 4 * w, gSleepDeep->igroupr[w]); }
+    for (unsigned w = 2; w < words * 2; w++) { write32 (gDist, 0xc00 + 4 * w, gSleepDeep->icfgr[w]); }
+    for (unsigned w = 8; w < words * 8; w++) { write32 (gDist, 0x400 + 4 * w, gSleepDeep->ipriorityr[w]); }
+    const uint32_t rcCount = gSleepDeep->irouter_count < 32U ? gSleepDeep->irouter_count : 32U;
+    for (uint32_t i = 0; i < rcCount; i++) {
+      write64 (gDist, 0x6000 + 8 * gSleepDeep->irouter_ids[i], gSleepDeep->irouter[i]);
+    }
+    write32 (gDist, 0, gSleepDeep->gicd_ctlr | 0x12U);
+    (void)waitClear (gDist, 0, 1U << 31);
+  }
   uint32_t pending[ARMCPU_SLEEP_SPI_WORDS] = {};
   for (unsigned w = 1; w < words; w++) { pending[w] = read32 (gDist, 0x200 + 4 * w); }   // ISPENDR
   const uint32_t source = armcpu_sleep_pending_source (pending, gSleepDeep->keep);
@@ -1869,19 +2019,8 @@ kern_return_t ArmCpu::startCPU (vm_offset_t, vm_offset_t)
   bool hvc = false;
   if (!psciConduit (&hvc)) { armcpu_smp_psci_rc[logicalId] = -1001; return KERN_NOT_SUPPORTED; }
   armcpu_smp_conduit = hvc ? 2 : 1;
-  static volatile uint32_t asked = 0;
-  if ((gStats || gPsciIdleInstalled) && __atomic_exchange_n (&asked, 1U, __ATOMIC_ACQ_REL) == 0) {
-    // What the firmware offers for idle. These calls change no state: PSCI_VERSION, then from PSCI 1.0 on PSCI_FEATURES of the SMC64
-    // CPU_SUSPEND and of PSCI_SET_SUSPEND_MODE.
-    // PSCI_VERSION is a 32-bit call: its answer is the low half of x0, and a negative one is an error.
-    const int32_t version = static_cast<int32_t> (psciCall (hvc, 0x84000000ULL, 0, 0, 0));
-    armcpu_psci[1] = version;
-    armcpu_psci[0] = 1;
-    if (version >= 0x10000) {
-      armcpu_psci[2] = static_cast<int32_t> (psciCall (hvc, 0x8400000aULL, 0xc4000001ULL, 0, 0));
-      armcpu_psci[3] = static_cast<int32_t> (psciCall (hvc, 0x8400000aULL, 0x8400000fULL, 0, 0));
-      armcpu_psci[0] = 2;
-    }
+  if (gStats || gPsciIdleInstalled || gSleepEnabled) {
+    queryPsciCapabilitiesOnce (hvc);
   }
   // PSCI 0.2 CPU_ON (SMC64 function id); the entry point is the kernel's physical reset vector page, whose reset
   // code selects this core's cpu_data entry by MPIDR affinity. The context id is unused by that code.

@@ -188,6 +188,18 @@ static void deep_wake_source(void)
     CHECK(ArmcpuWakePowerdown == 4);
 }
 
+static void gicd_restore_and_ds_gates(void)
+{
+    CHECK(!armcpu_sleep_gicd_needs_restore(0xd2u));
+    CHECK(!armcpu_sleep_gicd_needs_restore(0x12u));
+    CHECK(armcpu_sleep_gicd_needs_restore(0x00u));
+    CHECK(armcpu_sleep_gicd_needs_restore(0x10u));
+    CHECK(armcpu_sleep_gicd_needs_restore(0x02u));
+    CHECK(armcpu_sleep_gic_ds(0xd2u));
+    CHECK(armcpu_sleep_gic_ds(0x40u));
+    CHECK(!armcpu_sleep_gic_ds(0x12u));
+}
+
 int main(void)
 {
     keep_only_enabled_wake_spis();
@@ -212,6 +224,7 @@ int main(void)
     deep_state_gates();
     deep_after_inline();
     deep_wake_source();
+    gicd_restore_and_ds_gates();
     printf("checks %u\n", checks);
     return 0;
 }
