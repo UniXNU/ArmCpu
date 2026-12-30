@@ -1138,6 +1138,22 @@ extern "C" int armcpu_psci_idle_control (int set, int value)
   return 0;
 }
 
+// One field per core: power-downs / attempts, errors, and with the cpuidle selection the idle periods it kept in WFI by the busy
+// hysteresis, by the next timer and by prediction.
+extern "C" size_t armcpu_psci_idle_text (char *out, size_t size)
+{
+  if (out == nullptr || size == 0 || !gPsciIdleInstalled || gPsciCore == nullptr) { return 0; }
+  size_t n = static_cast<size_t> (snprintf (out, size, "mode=%u", __atomic_load_n (&gPsciIdleMode, __ATOMIC_ACQUIRE)));
+  const uint32_t seen = __atomic_load_n (&gCoreSeen, __ATOMIC_ACQUIRE);
+  for (unsigned id = 0; id < ARMCPU_SMP_SLOTS && n < size; ++id) {
+    if ((seen & (1U << id)) == 0) { continue; }
+    const struct armcpu_psci_core &c = gPsciCore[id];
+    n += static_cast<size_t> (snprintf (out + n, size - n, " cpu%u=%llu/%llu,e%llu,h%llu,t%llu,p%llu", id, c.powerdowns, c.attempts, c.errors,
+                                        c.lpm.busy, c.lpm.residency, c.lpm.predicted));
+  }
+  return n < size ? n : size - 1;
+}
+
 extern "C" void armcpu_psci_set_parked_mask (uint32_t mask)
 {
   mask &= ARMCPU_SMP_ALL_MASK & ~(1U << (gBootLogicalId & ARMCPU_SMP_SLOT_MASK));
