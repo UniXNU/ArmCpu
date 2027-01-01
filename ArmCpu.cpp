@@ -405,9 +405,11 @@ static bool gRemoteGic = false; // smp-gic=1: the boot CPU prepares a new core's
 // The handler runs in the primary interrupt context, before the EOI, and must clear a level source.
 // An SPI without a handler is counted and disabled instead of being acknowledged forever.
 #define ARMCPU_SPI_SLOTS 64
-struct ArmCpuSpi {uint32_t id; void (*handler) (void *); void *context; volatile uint64_t count; uint64_t targetAffinity;};
+struct ArmCpuSpi {uint32_t id; uint8_t next; void (*handler) (void *); void *context; volatile uint64_t count; uint64_t targetAffinity;};
 static ArmCpuSpi gSpi[ARMCPU_SPI_SLOTS];
-static uint32_t gSpiRoutes[1024];
+// The handlers of an INTID form a chain in registration order: the table holds the first slot + 1 and each slot the next one + 1, 0 ends it.
+static uint8_t gSpiRoutes[1024];
+static_assert (ARMCPU_SPI_SLOTS <= 255, "a slot + 1 must fit the uint8_t links of gSpiRoutes and ArmCpuSpi::next");
 static volatile uint32_t gSpiUsed = 0;
 static uint64_t gBootAffinity = 0;
 static uint32_t gBootLogicalId = 0;
@@ -478,14 +480,20 @@ static bool spiDispatch (uint32_t intid)
 {
   bool handled = false;
   if (intid < 32 || intid >= 1024) { return false; }
-  uint32_t routes = __atomic_load_n (&gSpiRoutes[intid], __ATOMIC_ACQUIRE);
-  while (routes) {
-    const uint32_t slot = __builtin_ctz (routes); routes &= routes - 1;
-    ArmCpuSpi &spi = gSpi[slot];
+  for (uint32_t link = __atomic_load_n (&gSpiRoutes[intid], __ATOMIC_ACQUIRE); link != 0;) {
+    ArmCpuSpi &spi = gSpi[link - 1];
     spi.count = spi.count + 1;
     spi.handler (spi.context); handled = true;
+    link = __atomic_load_n (&spi.next, __ATOMIC_ACQUIRE);
   }
   return handled;
+}
+// Appends a filled slot to the chain of its INTID. Registration holds the lock; spiDispatch walks the chain without it.
+static void spiRoute (uint32_t slot)
+{
+  uint8_t *link = &gSpiRoutes[gSpi[slot].id];
+  while (*link != 0) { link = &gSpi[*link - 1].next; }
+  __atomic_store_n (link, static_cast<uint8_t> (slot + 1), __ATOMIC_RELEASE);
 }
 extern "C" {
 volatile uint64_t armcpu_spi_unhandled = 0;
@@ -1928,9 +1936,9 @@ static IOReturn spiAttachUnlocked (uint32_t intid, bool edge, void (*handler) (v
                                     : gBootAffinity;
   const uint64_t liveAffinity = __atomic_load_n (&gSpiParkedToBoot, __ATOMIC_ACQUIRE) != 0 ? gBootAffinity : targetAffinity;
   write64 (gDist, 0x6000 + 8 * intid, liveAffinity);
-  gSpi[used] = {intid, handler, context, 0, targetAffinity};
+  gSpi[used] = {intid, 0, handler, context, 0, targetAffinity};
   __atomic_store_n (&gSpiUsed, used + 1, __ATOMIC_RELEASE);
-  __atomic_fetch_or (&gSpiRoutes[intid], 1U << used, __ATOMIC_RELEASE);
+  spiRoute (used);
   if (targetAffinity != gBootAffinity) { armcpu_spi_retargeted = armcpu_spi_retargeted + 1; }
   __asm__ volatile ("dsb sy" ::: "memory");
   write32 (gDist, 0x100 + word, bit); // ISENABLER
@@ -1976,9 +1984,9 @@ extern "C" IOReturn armcpu_spi_share (uint32_t intid, void (*handler) (void *), 
     for (uint32_t slot = 0; slot < used; ++slot) {
       if (gSpi[slot].id == intid) { existingTarget = gSpi[slot].targetAffinity; break; }
     }
-    gSpi[used] = {intid, handler, context, 0, existingTarget};
+    gSpi[used] = {intid, 0, handler, context, 0, existingTarget};
     __atomic_store_n (&gSpiUsed, used + 1, __ATOMIC_RELEASE);
-    __atomic_fetch_or (&gSpiRoutes[intid], 1U << used, __ATOMIC_RELEASE);
+    spiRoute (used);
   }
   IOLockUnlock (lock); return result;
 }
