@@ -2,7 +2,8 @@
 """Host tests of the shared interrupt paths of ArmCpu.cpp on a simulated distributor (tests/armcpu_spi_host.cpp).
 
 The functions named below are taken from ArmCpu.cpp as they are. Only their inline assembly is replaced: a system register read or
-write becomes simMrs or simMsr, a wait becomes simWait, and a barrier becomes nothing. Any other instruction fails the check.
+write becomes simMrs or simMsr, a wait becomes simWait, a dsb of its own becomes simBarrier, and an isb or a write of daifset becomes
+nothing. Any other instruction fails the check.
 """
 import re
 import subprocess
@@ -54,7 +55,7 @@ def assembly(match):
     if 'wfi' in steps:
         return 'simWait ();'
     if steps and all(re.match(r'(dsb|isb|msr daifset)\b', step) for step in steps):
-        return ';'
+        return 'simBarrier ();' if any(step.startswith('dsb') for step in steps) else ';'
     raise SystemExit(f'FAIL: shared interrupt host tests: no stand-in for the instruction {text}')
 
 

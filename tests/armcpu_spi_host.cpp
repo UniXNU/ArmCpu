@@ -24,7 +24,7 @@ static const Registers kRegisters[Files] = {
     {0x0400, 0x2000, 1, 1}, {0x0c00, 0x3000, 16, 4}, {0x6000, 0x8000, 1, 8},
 };
 struct Access {
-    char what;
+    char what;        // r, w, or b for a data barrier
     File file;
     uint32_t intid;   // the first interrupt of the register
     uint64_t value;
@@ -122,6 +122,7 @@ static uint64_t read64(uintptr_t base, unsigned offset) {return access('r', base
 static void write8(uintptr_t base, unsigned offset, uint8_t value) {access('w', base, offset, 1, value);}
 static void write32(uintptr_t base, unsigned offset, uint32_t value) {access('w', base, offset, 4, value);}
 static void write64(uintptr_t base, unsigned offset, uint64_t value) {access('w', base, offset, 8, value);}
+static void simBarrier() {sim.log.push_back({'b', Ctlr, 0, 0});}
 static bool waitClear(uintptr_t base, unsigned offset, uint32_t mask) {return (read32(base, offset) & mask) == 0;}
 
 // ---- The CPU interface, the virtual timer and the waiting core ----
@@ -320,7 +321,7 @@ static void attachEach()
             {'r', Typer, 0, sim.typer}, {'w', Disable, group, bit}, {'r', Ctlr, 0, sim.ctlr},
             {'r', Group, group, groups}, {'w', Group, group, groups | bit}, {'w', Priority, i, 0xa0},
             {'r', Config, i / 16 * 16, configs}, {'w', Config, i / 16 * 16, edge ? configs | config : configs & ~uint64_t(config)},
-            {'w', Router, i, kBoot}, {'w', Enable, group, bit},
+            {'w', Router, i, kBoot}, {'b', Ctlr, 0, 0}, {'w', Enable, group, bit},   // the handler visible before the line is on
             {'r', Group, group, groups | bit}, {'r', Enable, group, bit},
             {'r', Config, i / 16 * 16, edge ? configs | config : configs & ~uint64_t(config)}, {'r', Priority, i, 0xa0}, {'r', Router, i, kBoot}};
         CHECK(sim.log == expected);
@@ -330,13 +331,13 @@ static void attachEach()
 
         sim.log.clear();
         CHECK(armcpu_spi_mask(i, true) == kIOReturnSuccess);
-        CHECK(sim.log == (std::vector<Access>{{'w', Disable, group, bit}}));
+        CHECK(sim.log == (std::vector<Access>{{'w', Disable, group, bit}, {'b', Ctlr, 0, 0}}));
         raise(i);
         take();
         CHECK(d.calls == 0 && sim.ended.empty());
         sim.log.clear();
         CHECK(armcpu_spi_mask(i, false) == kIOReturnSuccess);
-        CHECK(sim.log == (std::vector<Access>{{'w', Enable, group, bit}}));
+        CHECK(sim.log == (std::vector<Access>{{'w', Enable, group, bit}, {'b', Ctlr, 0, 0}}));
         take();
         CHECK(d.calls == 1 && armcpu_spi_count(i) == 1 && sim.ended == std::vector<uint32_t>{i});
         CHECK(!sim.line[i].active && !sim.line[i].pending());
@@ -422,7 +423,9 @@ static void unhandledAndStorm()
         CHECK(!sim.line[i].enabled && !sim.line[i].active && sim.line[other.intid].enabled);
 
         CHECK(armcpu_spi_attach(i, false, handler, &stuck, nullptr, nullptr) == kIOReturnSuccess);
+        sim.log.clear();
         take();
+        CHECK(sim.log == (std::vector<Access>{{'w', Disable, i / 32 * 32, 1u << i % 32}, {'b', Ctlr, 0, 0}}));
         CHECK(armcpu_spi_storm_count == 1 && armcpu_spi_storm_id == i && stuck.calls == 16383);
         CHECK(!sim.line[i].enabled && !sim.line[i].active && sim.line[other.intid].enabled && sim.ended.size() == 16384);
         raise(other.intid);
@@ -508,7 +511,7 @@ static void route()
     gCoreOnlineMask = 0xf;
     restoreSpisAfterSleep();
     spread();
-    CHECK(sim.log.size() == d.size());
+    CHECK(sim.log.size() == d.size() + 1 && sim.log.back().what == 'b');
 }
 
 // Platform sleep with two wake sources among the devices.
@@ -523,6 +526,8 @@ static int shouldWake(uint32_t intid)
     if (answer[n] == 0) sim.line[intid].asserted = 0;
     return answer[n] == 1;      // 0 no and quiet, 1 yes, 2 no and the line stays up
 }
+// The board's restore leaves every line on; the wake puts back only what was on before.
+static void allOn() {for (uint32_t i : shared) sim.line[i].enabled = 1;}
 static void onlySources(uint32_t without = 0)
 {
     for (uint32_t i : shared) CHECK(sim.line[i].enabled == ((i == sources[0] || i == sources[1]) && i != without));
@@ -540,6 +545,7 @@ static void prepareSleep(uint32_t a, uint32_t b)
     memset(answer, 0, sizeof answer);
     board = {};
     board.should_wake = shouldWake;
+    board.restore = allOn;
     board.wake_spis = sources;
     board.wake_spi_count = 2;
     gSleepBoard = &board;
