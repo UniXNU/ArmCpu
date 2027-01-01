@@ -9,6 +9,7 @@
 #include <libkern/libkern.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
+#include "ArmCpuGic.h"
 #include "ArmCpuSleep.h"
 #include "ArmCpuPsciIdle.h"
 
@@ -135,7 +136,7 @@ static void (*volatile gSleepTickResume) (void) = nullptr;
 struct ArmcpuSleepDeepContext {
   uint32_t saved[ARMCPU_SLEEP_SPI_WORDS];
   uint32_t keep[ARMCPU_SLEEP_SPI_WORDS];
-  unsigned words;
+  uint32_t typer;
   uint64_t start;
   bool tickSuspended;
 };
@@ -252,12 +253,13 @@ static void write64 (uintptr_t base, unsigned offset, uint64_t value)
 static void spiIpiConfigure (uintptr_t dist, uint32_t core, uint64_t aff)
 {
   const uint32_t id = kIpiSpiBase + core;
-  write32 (dist, 0x80 + (id / 32) * 4, read32 (dist, 0x80 + (id / 32) * 4) | (1U << (id % 32)));
-  write32 (dist, 0xc00 + (id / 16) * 4, read32 (dist, 0xc00 + (id / 16) * 4) | (2U << ((id % 16) * 2)));
-  write32 (dist, 0x400 + (id / 4) * 4, 0x80808080);
-  write64 (dist, 0x6000 + 8 * id, aff & 0xff00ffffffULL);
+  const unsigned group = armcpu_gicd (ArmcpuGicdIgroupr, id), cfg = armcpu_gicd (ArmcpuGicdIcfgr, id);
+  write32 (dist, group, read32 (dist, group) | armcpu_gic_bit (id));
+  write32 (dist, cfg, read32 (dist, cfg) | armcpu_gic_edge (id));
+  write32 (dist, armcpu_gicd (ArmcpuGicdIpriorityr, id & ~3U), 0x80808080);
+  write64 (dist, armcpu_gicd (ArmcpuGicdIrouter, id), aff & 0xff00ffffffULL);
   __asm__ volatile ("dsb sy" ::: "memory");
-  write32 (dist, 0x100 + (id / 32) * 4, 1U << (id % 32));
+  write32 (dist, armcpu_gicd (ArmcpuGicdIsenabler, id), armcpu_gic_bit (id));
   __asm__ volatile ("dsb sy" ::: "memory");
 }
 
@@ -271,12 +273,11 @@ static void configureBootSpiIpis (uintptr_t dist)
   uint32_t mask = 0;
   for (unsigned i = 0; i < topology->num_cpus; ++i) {
     const int core = ml_get_cpu_number (topology->cpus[i].phys_id);
-    if (core >= 0 && core < ARMCPU_SMP_SLOTS) { mask |= 1U << ((kIpiSpiBase + static_cast<unsigned> (core)) % 32); }
+    if (core >= 0 && core < ARMCPU_SMP_SLOTS) { mask |= armcpu_gic_bit (kIpiSpiBase + static_cast<unsigned> (core)); }
   }
-  const unsigned word = (kIpiSpiBase / 32) * 4;
-  write32 (dist, 0x180 + word, mask);
+  write32 (dist, armcpu_gicd (ArmcpuGicdIcenabler, kIpiSpiBase), mask);
   if (!waitClear (dist, 0, 1U << 31)) { panic ("ArmCpu: cannot mask SPI IPIs for setup"); }
-  write32 (dist, 0x280 + word, mask);
+  write32 (dist, armcpu_gicd (ArmcpuGicdIcpendr, kIpiSpiBase), mask);
   for (unsigned i = 0; i < topology->num_cpus; ++i) {
     const uint32_t aff = topology->cpus[i].phys_id;
     const int core = ml_get_cpu_number (aff);
@@ -288,7 +289,7 @@ static void spiIpiSend (uintptr_t dist, uint32_t core)
 {
   const uint32_t id = kIpiSpiBase + core;
   __asm__ volatile ("dsb ishst" ::: "memory");
-  write32 (dist, 0x200 + (id / 32) * 4, 1U << (id % 32));
+  write32 (dist, armcpu_gicd (ArmcpuGicdIspendr, id), armcpu_gic_bit (id));
   __asm__ volatile ("dsb sy" ::: "memory");
 }
 
@@ -395,7 +396,8 @@ static class ArmCpu *volatile gPending[ARMCPU_SMP_SLOTS];
 static volatile uint32_t gBootRegistered = 0;
 static bool gRemoteGic = false; // smp-gic=1: the boot CPU prepares a new core's redistributor before CPU_ON
 
-// Shared peripheral interrupts (GICv3 SPIs, INTID 32..1019). A driver attaches a handler for one INTID; the line is set to
+// Shared peripheral interrupts (GICv3 SPIs, INTID 32..1019, and the extended SPIs of a GICv3.1 distributor, INTID 4096..5119;
+// ArmCpuGic.h). A driver attaches a handler for one INTID; the line is set to
 // Group 1 non-secure, priority 0xa0, the given trigger and routed to the boot CPU during early boot (GICD_IROUTER, affinity
 // routing is on), then enabled. Once SMP bring-up completes, retargetSpisAfterSmp() spreads SPIs round-robin across online
 // P-cores (excluding the highest-numbered P-core when >= 2 exist, keeping SM8550 cpu7 Cortex-X3 clean for WindowServer),
@@ -407,8 +409,9 @@ static bool gRemoteGic = false; // smp-gic=1: the boot CPU prepares a new core's
 #define ARMCPU_SPI_SLOTS 64
 struct ArmCpuSpi {uint32_t id; uint8_t next; void (*handler) (void *); void *context; volatile uint64_t count; uint64_t targetAffinity;};
 static ArmCpuSpi gSpi[ARMCPU_SPI_SLOTS];
-// The handlers of an INTID form a chain in registration order: the table holds the first slot + 1 and each slot the next one + 1, 0 ends it.
-static uint8_t gSpiRoutes[1024];
+// The handlers of an INTID form a chain in registration order: the table, indexed by armcpu_gic_line, holds the first slot + 1 and each
+// slot the next one + 1, 0 ends it.
+static uint8_t gSpiRoutes[ARMCPU_GIC_LINES];
 static_assert (ARMCPU_SPI_SLOTS <= 255, "a slot + 1 must fit the uint8_t links of gSpiRoutes and ArmCpuSpi::next");
 static volatile uint32_t gSpiUsed = 0;
 static uint64_t gBootAffinity = 0;
@@ -479,8 +482,7 @@ static IOLock *spiRegistrationLock (void)
 static bool spiDispatch (uint32_t intid)
 {
   bool handled = false;
-  if (intid < 32 || intid >= 1024) { return false; }
-  for (uint32_t link = __atomic_load_n (&gSpiRoutes[intid], __ATOMIC_ACQUIRE); link != 0;) {
+  for (uint32_t link = __atomic_load_n (&gSpiRoutes[armcpu_gic_line (intid)], __ATOMIC_ACQUIRE); link != 0;) {
     ArmCpuSpi &spi = gSpi[link - 1];
     spi.count = spi.count + 1;
     spi.handler (spi.context); handled = true;
@@ -491,9 +493,30 @@ static bool spiDispatch (uint32_t intid)
 // Appends a filled slot to the chain of its INTID. Registration holds the lock; spiDispatch walks the chain without it.
 static void spiRoute (uint32_t slot)
 {
-  uint8_t *link = &gSpiRoutes[gSpi[slot].id];
+  uint8_t *link = &gSpiRoutes[armcpu_gic_line (gSpi[slot].id)];
   while (*link != 0) { link = &gSpi[*link - 1].next; }
   __atomic_store_n (link, static_cast<uint8_t> (slot + 1), __ATOMIC_RELEASE);
+}
+// The registers with a bit per interrupt, one word of a line bitmap each, for all shared interrupts the distributor has (typer).
+static void spiReadWords (uintptr_t dist, uint32_t typer, enum armcpu_gicd_file file, uint32_t words[ARMCPU_GIC_WORDS])
+{
+  for (unsigned w = 1; w < ARMCPU_GIC_WORDS; w++) {
+    const uint32_t intid = armcpu_gic_intid (32 * w);
+    if (armcpu_gic_has (typer, intid)) { words[w] = read32 (dist, armcpu_gicd (file, intid)); }
+  }
+}
+static void spiDisableAll (uintptr_t dist, uint32_t typer)
+{
+  for (unsigned w = 1; w < ARMCPU_GIC_WORDS; w++) {
+    const uint32_t intid = armcpu_gic_intid (32 * w);
+    if (armcpu_gic_has (typer, intid)) { write32 (dist, armcpu_gicd (ArmcpuGicdIcenabler, intid), 0xffffffff); }
+  }
+}
+static void spiEnable (uintptr_t dist, const uint32_t words[ARMCPU_GIC_WORDS])
+{
+  for (unsigned w = 1; w < ARMCPU_GIC_WORDS; w++) {
+    if (words[w] != 0) { write32 (dist, armcpu_gicd (ArmcpuGicdIsenabler, armcpu_gic_intid (32 * w)), words[w]); }
+  }
 }
 extern "C" {
 volatile uint64_t armcpu_spi_unhandled = 0;
@@ -596,10 +619,7 @@ bool ArmCpu::initDistributor (void)
   if (!waitClear (dist, 0, 1U << 31)) { return false; }
   write32 (dist, 0, (ctl & ~3U) | 16U);
   if (!waitClear (dist, 0, 1U << 31)) { return false; }
-  unsigned interrupts = ((read32 (dist, 4) & 31) + 1) * 32;
-  for (unsigned id = 32; id < interrupts && id < 1020; id += 32) {
-    write32 (dist, 0x180 + id / 8, 0xffffffff);
-  }
+  spiDisableAll (dist, read32 (dist, 4));
   return true;
 }
 
@@ -911,7 +931,7 @@ static void retargetSpisAfterSmp (void)
       gSpi[slot].targetAffinity = target;
       if (target != gBootAffinity) {
         if (__atomic_load_n (&gSpiParkedToBoot, __ATOMIC_ACQUIRE) == 0) {
-          write64 (gDist, 0x6000 + 8 * intid, target);
+          write64 (gDist, armcpu_gicd (ArmcpuGicdIrouter, intid), target);
         }
         ++moved;
       }
@@ -942,7 +962,7 @@ static void restoreSpisAfterSleep (void)
     }
     if (dup) { continue; }
     const uint64_t target = gSpi[slot].targetAffinity;
-    if (target != 0 && target != gBootAffinity) { write64 (gDist, 0x6000 + 8 * intid, target); }
+    if (target != 0 && target != gBootAffinity) { write64 (gDist, armcpu_gicd (ArmcpuGicdIrouter, intid), target); }
   }
   if (gSpiNormalTargetMask != 0) { armcpu_spi_target_mask = gSpiNormalTargetMask; }
   __asm__ volatile ("dsb sy" ::: "memory");
@@ -1129,7 +1149,7 @@ extern "C" int armcpu_spi_park_to_boot (int park)
     if (dup) { continue; }
     const uint64_t target = want != 0 ? gBootAffinity
                                       : (gSpi[slot].targetAffinity != 0 ? gSpi[slot].targetAffinity : gBootAffinity);
-    write64 (gDist, 0x6000 + 8 * intid, target);
+    write64 (gDist, armcpu_gicd (ArmcpuGicdIrouter, intid), target);
   }
   __asm__ volatile ("dsb sy" ::: "memory");
   __atomic_store_n (&gSpiParkedToBoot, want, __ATOMIC_RELEASE);
@@ -1311,7 +1331,7 @@ void ArmCpu::interrupt (void)
     __asm__ volatile ("mrs %0, icc_iar1_el1" : "=r" (id));
     const uint32_t intid = static_cast<uint32_t> (id & 0xffffff);
     armcpu_irq_id = intid;
-    if (intid >= 1020) {
+    if (!armcpu_gic_taken (intid)) {
       armcpu_irq_phase = 0;
       if (drained > 128) { armcpu_irq_long_drains = armcpu_irq_long_drains + 1; }
       if (drained > armcpu_irq_drain_most) { armcpu_irq_drain_most = drained; }
@@ -1368,7 +1388,7 @@ void ArmCpu::interrupt (void)
         if (stormSpiId == intid && stormSpiVotes >= kSpiStormLimit && gDist != 0) {
           __atomic_fetch_add (&armcpu_spi_storm_count, 1, __ATOMIC_RELAXED);
           __atomic_store_n (&armcpu_spi_storm_id, intid, __ATOMIC_RELEASE);
-          write32 (gDist, 0x180 + (intid / 32) * 4, 1U << (intid % 32));
+          write32 (gDist, armcpu_gicd (ArmcpuGicdIcenabler, intid), armcpu_gic_bit (intid));
           __asm__ volatile ("dsb sy" ::: "memory");
           stormSpiId = 0;
           stormSpiVotes = 0;
@@ -1376,7 +1396,7 @@ void ArmCpu::interrupt (void)
         } else if (gDist != 0) {
           armcpu_spi_unhandled = armcpu_spi_unhandled + 1;
           armcpu_spi_unhandled_id = intid;
-          write32 (gDist, 0x180 + (intid / 32) * 4, 1U << (intid % 32));
+          write32 (gDist, armcpu_gicd (ArmcpuGicdIcenabler, intid), armcpu_gic_bit (intid));
         } else {
           panic ("ArmCpu: unexpected architectural IRQ %llu", id);
         }
@@ -1630,7 +1650,7 @@ static void sleepAcknowledge (void)
   uint64_t id;
   __asm__ volatile ("mrs %0, icc_iar1_el1" : "=r" (id));
   id &= 0xffffff;
-  if (id < 1020) { __asm__ volatile ("msr icc_eoir1_el1, %0\n\tisb" :: "r" (id) : "memory"); }
+  if (armcpu_gic_taken (static_cast<uint32_t> (id))) { __asm__ volatile ("msr icc_eoir1_el1, %0\n\tisb" :: "r" (id) : "memory"); }
 }
 
 // The boot core, interrupts masked: only the board's enabled wake sources stay on at the distributor, and the CPU interface's Group 1 is
@@ -1651,10 +1671,9 @@ static void sleepBootWait (void)
     st.phase = 5;
     return;
   }
-  const unsigned lines = ((read32 (gDist, 4) & 31) + 1) * 32;
-  const unsigned words = lines / 32 < ARMCPU_SLEEP_SPI_WORDS ? lines / 32 : ARMCPU_SLEEP_SPI_WORDS;
+  const uint32_t typer = read32 (gDist, 4);
   uint32_t saved[ARMCPU_SLEEP_SPI_WORDS] = {}, keep[ARMCPU_SLEEP_SPI_WORDS];
-  for (unsigned w = 1; w < words; w++) { saved[w] = read32 (gDist, 0x100 + 4 * w); }
+  spiReadWords (gDist, typer, ArmcpuGicdIsenabler, saved);
   armcpu_sleep_keep (saved, board != nullptr ? board->wake_spis : nullptr, board != nullptr ? board->wake_spi_count : 0, keep);
   const uint64_t start = counter ();
   const uint64_t wakeAt = armcpu_sleep_deadline (start, gSleepWakeAfterS, gCounterHz);
@@ -1681,7 +1700,7 @@ static void sleepBootWait (void)
     cleanToMemory (ResetHandlerData, 0x1000);
     cleanToMemory (const_boot_args, 0x1000);
   }
-  for (unsigned w = 1; w < words; w++) { write32 (gDist, 0x180 + 4 * w, 0xffffffff); }
+  spiDisableAll (gDist, typer);
   (void)waitClear (gDist, 0, 1U << 31);
   // Secondary cores are powered off during platform sleep; route registered SPIs to the boot core so wake sources reach WFI,
   // and clear non-boot online bits so secondary wake restores P-core routes once all cores return.
@@ -1689,12 +1708,12 @@ static void sleepBootWait (void)
     __atomic_store_n (&gCoreOnlineMask, 1U << (gBootLogicalId & ARMCPU_SMP_SLOT_MASK), __ATOMIC_RELEASE);
     const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
     for (uint32_t slot = 0; slot < used; slot++) {
-      write64 (gDist, 0x6000 + 8 * gSpi[slot].id, gBootAffinity);
+      write64 (gDist, armcpu_gicd (ArmcpuGicdIrouter, gSpi[slot].id), gBootAffinity);
     }
     __asm__ volatile ("dsb sy" ::: "memory");
     __atomic_store_n (&gSpiSleepPendingRestore, 1U, __ATOMIC_RELEASE);
   }
-  for (unsigned w = 1; w < words; w++) { if (keep[w] != 0) { write32 (gDist, 0x100 + 4 * w, keep[w]); } }
+  spiEnable (gDist, keep);
   if (board != nullptr && board->prepare != nullptr) { board->prepare (); }
   sleepArmTimer (armcpu_sleep_next (wakeAt, tickAt));
   uint64_t value = 1;
@@ -1708,7 +1727,7 @@ static void sleepBootWait (void)
       // What sleepDeepFinish needs if this call does not come back here (the core powered down and woke through the reset vector).
       memcpy (gSleepDeep->saved, saved, sizeof (saved));
       memcpy (gSleepDeep->keep, keep, sizeof (keep));
-      gSleepDeep->words = words;
+      gSleepDeep->typer = typer;
       gSleepDeep->start = start;
       gSleepDeep->tickSuspended = tickSuspended;
       __atomic_store_n (&gSleepDeepPending, 1U, __ATOMIC_RELEASE);
@@ -1729,10 +1748,10 @@ static void sleepBootWait (void)
     uint64_t hppir;
     __asm__ volatile ("mrs %0, icc_hppir1_el1" : "=r" (hppir));
     intid = static_cast<uint32_t> (hppir & 0xffffff);
-    if (intid >= 1020) { continue; }
+    if (!armcpu_gic_taken (intid)) { continue; }
     if (intid == kVirtualTimerPpi) {
       uint32_t pending[ARMCPU_SLEEP_SPI_WORDS] = {};
-      for (unsigned w = 1; w < words; w++) { pending[w] = read32 (gDist, 0x200 + 4 * w); }   // ISPENDR
+      spiReadWords (gDist, typer, ArmcpuGicdIspendr, pending);
       const uint32_t source = armcpu_sleep_pending_source (pending, keep);
       if (source != ARMCPU_SLEEP_SPURIOUS && board != nullptr && board->should_wake != nullptr && board->should_wake (source)) {
         intid = source;
@@ -1759,10 +1778,10 @@ static void sleepBootWait (void)
     sleepAcknowledge ();
     st.spurious = st.spurious + 1;
     if (!armcpu_sleep_storm (&storm, intid, counter (), gCounterHz / 1000)) { continue; }
-    const uint32_t bit = 1U << (intid % 32);
-    if (intid >= 32 && (keep[intid / 32] & bit) != 0) {
-      keep[intid / 32] &= ~bit;
-      write32 (gDist, 0x180 + 4 * (intid / 32), bit);   // ICENABLER: off until the enables are put back
+    const uint32_t word = armcpu_gic_line (intid) / 32, bit = armcpu_gic_bit (intid);
+    if (word != 0 && (keep[word] & bit) != 0) {
+      keep[word] &= ~bit;
+      write32 (gDist, armcpu_gicd (ArmcpuGicdIcenabler, intid), bit);   // off until the enables are put back
       (void)waitClear (gDist, 0, 1U << 31);
       st.masked = st.masked + 1;
       if (armcpu_sleep_armed (keep) || wakeAt != ARMCPU_SLEEP_NEVER) { continue; }
@@ -1775,9 +1794,9 @@ static void sleepBootWait (void)
   __asm__ volatile ("msr icc_igrpen1_el1, %0\n\tdsb sy\n\tisb" :: "r" (value) : "memory");
   sleepArmTimer (ARMCPU_SLEEP_NEVER);
   if (board != nullptr && board->restore != nullptr) { board->restore (); }
-  for (unsigned w = 1; w < words; w++) { write32 (gDist, 0x180 + 4 * w, 0xffffffff); }
+  spiDisableAll (gDist, typer);
   (void)waitClear (gDist, 0, 1U << 31);
-  for (unsigned w = 1; w < words; w++) { if (saved[w] != 0) { write32 (gDist, 0x100 + 4 * w, saved[w]); } }
+  spiEnable (gDist, saved);
   st.last_intid = intid;
   st.last_reason = reason;
   st.asleep_ticks = counter () - start;
@@ -1798,17 +1817,17 @@ void ArmCpu::sleepDeepFinish (void)
   st.phase = 4;
   armcpu_sleep_deep[ArmcpuDeepPowerdowns] = armcpu_sleep_deep[ArmcpuDeepPowerdowns] + 1;
   sleepArmTimer (ARMCPU_SLEEP_NEVER);
-  const unsigned words = gSleepDeep->words < ARMCPU_SLEEP_SPI_WORDS ? gSleepDeep->words : ARMCPU_SLEEP_SPI_WORDS;
+  const uint32_t typer = gSleepDeep->typer;
   uint32_t pending[ARMCPU_SLEEP_SPI_WORDS] = {};
-  for (unsigned w = 1; w < words; w++) { pending[w] = read32 (gDist, 0x200 + 4 * w); }   // ISPENDR
+  spiReadWords (gDist, typer, ArmcpuGicdIspendr, pending);
   const uint32_t source = armcpu_sleep_pending_source (pending, gSleepDeep->keep);
   armcpu_sleep_deep[ArmcpuDeepLastSource] = source;
   // The board records its wake source (and clears a lid edge it turns down); the system is awake either way.
   if (source != ARMCPU_SLEEP_SPURIOUS && board != nullptr && board->should_wake != nullptr) { (void)board->should_wake (source); }
   if (board != nullptr && board->restore != nullptr) { board->restore (); }
-  for (unsigned w = 1; w < words; w++) { write32 (gDist, 0x180 + 4 * w, 0xffffffff); }
+  spiDisableAll (gDist, typer);
   (void)waitClear (gDist, 0, 1U << 31);
-  for (unsigned w = 1; w < words; w++) { if (gSleepDeep->saved[w] != 0) { write32 (gDist, 0x100 + 4 * w, gSleepDeep->saved[w]); } }
+  spiEnable (gDist, gSleepDeep->saved);
   uint64_t rewakes = 0;
   restoreGicAfterPowerdown (&rewakes);
   st.last_intid = source;
@@ -1917,37 +1936,37 @@ static IOReturn spiAttachUnlocked (uint32_t intid, bool edge, void (*handler) (v
                                    uint32_t *readback, uint64_t *router)
 {
   if (gDist == 0 || armcpu_gic_ready == 0 || handler == nullptr) { return kIOReturnNotReady; }
-  const unsigned interrupts = ((read32 (gDist, 4) & 31) + 1) * 32;
-  if (intid < 32 || intid >= 1020 || intid >= interrupts) { return kIOReturnBadArgument; }
+  if (!armcpu_gic_has (read32 (gDist, 4), intid)) { return kIOReturnBadArgument; }
   const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
   for (uint32_t slot = 0; slot < used; slot++) {
     if (gSpi[slot].id == intid) { return kIOReturnExclusiveAccess; }
   }
   if (used >= ARMCPU_SPI_SLOTS) { return kIOReturnNoResources; }
-  const uint32_t word = (intid / 32) * 4, bit = 1U << (intid % 32);
-  write32 (gDist, 0x180 + word, bit); // ICENABLER while it is reconfigured
+  const unsigned group = armcpu_gicd (ArmcpuGicdIgroupr, intid), enable = armcpu_gicd (ArmcpuGicdIsenabler, intid),
+                 priority = armcpu_gicd (ArmcpuGicdIpriorityr, intid), cfg = armcpu_gicd (ArmcpuGicdIcfgr, intid),
+                 route = armcpu_gicd (ArmcpuGicdIrouter, intid);
+  const uint32_t bit = armcpu_gic_bit (intid), edgeBit = armcpu_gic_edge (intid);
+  write32 (gDist, armcpu_gicd (ArmcpuGicdIcenabler, intid), bit); // off while it is reconfigured
   if (!waitClear (gDist, 0, 1U << 31)) { return kIOReturnTimeout; }
-  write32 (gDist, 0x80 + word, read32 (gDist, 0x80 + word) | bit); // IGROUPR: group 1 (RAZ/WI if secure owns it)
-  write8 (gDist, 0x400 + intid, 0xa0);
-  const unsigned cfg = 0xc00 + (intid / 16) * 4, shift = (intid % 16) * 2 + 1;
-  write32 (gDist, cfg, (read32 (gDist, cfg) & ~(1U << shift)) | ((edge ? 1U : 0U) << shift));
+  write32 (gDist, group, read32 (gDist, group) | bit); // group 1 (RAZ/WI if secure owns it)
+  write8 (gDist, priority, 0xa0);
+  write32 (gDist, cfg, (read32 (gDist, cfg) & ~edgeBit) | (edge ? edgeBit : 0U));
   const uint64_t targetAffinity = (__atomic_load_n (&gSmpSpiReady, __ATOMIC_ACQUIRE) != 0 && gSpiCpuArg != 0)
                                     ? spiSelectAffinity (gSpiRrCursor++, nullptr)
                                     : gBootAffinity;
   const uint64_t liveAffinity = __atomic_load_n (&gSpiParkedToBoot, __ATOMIC_ACQUIRE) != 0 ? gBootAffinity : targetAffinity;
-  write64 (gDist, 0x6000 + 8 * intid, liveAffinity);
+  write64 (gDist, route, liveAffinity);
   gSpi[used] = {intid, 0, handler, context, 0, targetAffinity};
   __atomic_store_n (&gSpiUsed, used + 1, __ATOMIC_RELEASE);
   spiRoute (used);
   if (targetAffinity != gBootAffinity) { armcpu_spi_retargeted = armcpu_spi_retargeted + 1; }
   __asm__ volatile ("dsb sy" ::: "memory");
-  write32 (gDist, 0x100 + word, bit); // ISENABLER
+  write32 (gDist, enable, bit);
   if (readback != nullptr) {
-    *readback = ((read32 (gDist, 0x80 + word) & bit) ? 1U : 0U) | ((read32 (gDist, 0x100 + word) & bit) ? 2U : 0U) |
-                (((read32 (gDist, cfg) >> shift) & 1U) << 2) |
-                (static_cast<uint32_t> (read8 (gDist, 0x400 + intid)) << 8);
+    *readback = ((read32 (gDist, group) & bit) ? 1U : 0U) | ((read32 (gDist, enable) & bit) ? 2U : 0U) |
+                ((read32 (gDist, cfg) & edgeBit) ? 4U : 0U) | (static_cast<uint32_t> (read8 (gDist, priority)) << 8);
   }
-  if (router != nullptr) { *router = read64 (gDist, 0x6000 + 8 * intid); }
+  if (router != nullptr) { *router = read64 (gDist, route); }
   return kIOReturnSuccess;
 }
 
@@ -1965,7 +1984,7 @@ extern "C" IOReturn armcpu_spi_attach (uint32_t intid, bool edge, void (*handler
 // handlers until platform shutdown, so IRQ dispatch needs no locks or allocation.
 extern "C" IOReturn armcpu_spi_share (uint32_t intid, void (*handler) (void *), void *context)
 {
-  if (gDist == 0 || !armcpu_gic_ready || handler == nullptr || intid < 32 || intid >= 1020) { return kIOReturnBadArgument; }
+  if (gDist == 0 || !armcpu_gic_ready || handler == nullptr || armcpu_gic_line (intid) == 0) { return kIOReturnBadArgument; }
   IOLock *lock = spiRegistrationLock ();
   if (lock == nullptr) { return kIOReturnNoResources; }
   IOLockLock (lock);
@@ -1977,7 +1996,7 @@ extern "C" IOReturn armcpu_spi_share (uint32_t intid, void (*handler) (void *), 
     if (gSpi[slot].handler == handler && gSpi[slot].context == context) { IOLockUnlock (lock); return kIOReturnSuccess; }
   }
   if (!found) { result = spiAttachUnlocked (intid, false, handler, context, nullptr, nullptr); }
-  else if (read32 (gDist, 0xc00 + (intid / 16) * 4) & (2U << ((intid % 16) * 2))) { result = kIOReturnBadArgument; }
+  else if (read32 (gDist, armcpu_gicd (ArmcpuGicdIcfgr, intid)) & armcpu_gic_edge (intid)) { result = kIOReturnBadArgument; }
   else if (used >= ARMCPU_SPI_SLOTS) { result = kIOReturnNoResources; }
   else {
     uint64_t existingTarget = gBootAffinity;
@@ -1994,9 +2013,10 @@ extern "C" IOReturn armcpu_spi_share (uint32_t intid, void (*handler) (void *), 
 // Usable from primary IRQ context; no lock, allocation or serial-engine access.
 extern "C" IOReturn armcpu_spi_mask (uint32_t intid, bool masked)
 {
-  if (!gDist || !armcpu_gic_ready || intid < 32 || intid >= 1020) { return kIOReturnNotReady; }
-  if (!__atomic_load_n (&gSpiRoutes[intid], __ATOMIC_ACQUIRE)) { return kIOReturnNotFound; }
-  write32 (gDist, (masked ? 0x180U : 0x100U) + (intid / 32) * 4, 1U << (intid % 32));
+  const uint32_t line = armcpu_gic_line (intid);
+  if (!gDist || !armcpu_gic_ready || line == 0) { return kIOReturnNotReady; }
+  if (!__atomic_load_n (&gSpiRoutes[line], __ATOMIC_ACQUIRE)) { return kIOReturnNotFound; }
+  write32 (gDist, armcpu_gicd (masked ? ArmcpuGicdIcenabler : ArmcpuGicdIsenabler, intid), armcpu_gic_bit (intid));
   __asm__ volatile ("dsb sy" ::: "memory");
   return kIOReturnSuccess;
 }

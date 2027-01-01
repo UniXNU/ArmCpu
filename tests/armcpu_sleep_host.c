@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host tests of the platform sleep logic (ArmCpuSleep.h): which distributor enables stay on while the boot core waits, and what
-// a pending interrupt means for the wait. Interrupt numbers are GIC INTIDs (SPI n is INTID 32 + n).
+// a pending interrupt means for the wait. Interrupt numbers are GIC INTIDs (ArmCpuGic.h).
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -9,8 +9,10 @@
 static unsigned checks;
 #define CHECK(x) do {if (!(x)) {fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); exit(1);} ++checks;} while (0)
 
-static void set(uint32_t words[ARMCPU_SLEEP_SPI_WORDS], uint32_t intid) {words[intid / 32] |= 1u << (intid % 32);}
-static int isset(const uint32_t words[ARMCPU_SLEEP_SPI_WORDS], uint32_t intid) {return (words[intid / 32] >> (intid % 32)) & 1u;}
+// Words 0..31 are the INTIDs up to 1023, words 32..63 those from 4096 to 5119.
+static uint32_t word(uint32_t intid) {return intid < 4096 ? intid / 32 : intid / 32 - 96;}
+static void set(uint32_t words[ARMCPU_SLEEP_SPI_WORDS], uint32_t intid) {words[word(intid)] |= 1u << (intid % 32);}
+static int isset(const uint32_t words[ARMCPU_SLEEP_SPI_WORDS], uint32_t intid) {return (words[word(intid)] >> (intid % 32)) & 1u;}
 static unsigned count(const uint32_t words[ARMCPU_SLEEP_SPI_WORDS])
 {
     unsigned n = 0;
@@ -34,10 +36,26 @@ static void keep_ignores_out_of_range(void)
 {
     uint32_t saved[ARMCPU_SLEEP_SPI_WORDS], keep[ARMCPU_SLEEP_SPI_WORDS];
     memset(saved, 0xff, sizeof saved);
-    const uint32_t wake[] = {31, 1020, 4096, 240};
-    armcpu_sleep_keep(saved, wake, 4, keep);
-    CHECK(count(keep) == 1 && isset(keep, 240));        // PPI 31 and INTIDs past 1019 are not SPIs
+    const uint32_t wake[] = {31, 1020, 1023, 1024, 4095, 5120, 8192, UINT32_MAX, 240};
+    armcpu_sleep_keep(saved, wake, 9, keep);
+    CHECK(count(keep) == 1 && isset(keep, 240));        // PPI 31 and INTIDs past 1019 that are no extended SPIs are not SPIs
     CHECK(keep[0] == 0);                                // word 0 (SGIs, PPIs) is never touched
+}
+
+// Extended SPIs as wake sources: kept in their own words, apart from the SPI with the same bit, and found pending as INTIDs again.
+static void extended_wake_spis(void)
+{
+    uint32_t saved[ARMCPU_SLEEP_SPI_WORDS] = {0}, keep[ARMCPU_SLEEP_SPI_WORDS], pending[ARMCPU_SLEEP_SPI_WORDS] = {0};
+    set(saved, 4096); set(saved, 4368); set(saved, 5119); set(saved, 272);
+    const uint32_t wake[] = {5119, 4368, 4369, 240};
+    armcpu_sleep_keep(saved, wake, 4, keep);
+    CHECK(count(keep) == 2 && isset(keep, 4368) && isset(keep, 5119) && armcpu_sleep_armed(keep));
+    set(pending, 272); set(pending, 4096);
+    CHECK(armcpu_sleep_pending_source(pending, keep) == ARMCPU_SLEEP_SPURIOUS);
+    set(pending, 5119);
+    CHECK(armcpu_sleep_pending_source(pending, keep) == 5119u);
+    set(pending, 4368);
+    CHECK(armcpu_sleep_pending_source(pending, keep) == 4368u);
 }
 
 static void decide_board_wake(void) {CHECK(armcpu_sleep_decide(240, 1, 27) == ArmcpuWakeSource);}
@@ -192,6 +210,7 @@ int main(void)
 {
     keep_only_enabled_wake_spis();
     keep_ignores_out_of_range();
+    extended_wake_spis();
     decide_board_wake();
     decide_timer();
     decide_none_1023();

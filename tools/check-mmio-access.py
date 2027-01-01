@@ -43,8 +43,8 @@ for number, line in enumerate(outside.splitlines(), 1):
 # neighbouring words, byte priorities, 64-bit routers and redistributor TYPERs walked frame by frame.
 PROBES = [
     (('read32',), r'''
-// The word count is read from GICD_TYPER and clamped to a constant, as sleepBootWait does; that bound is what lets the compiler walk
-// the file with a post-indexed load.
+// The word count is read from GICD_TYPER and clamped to a constant; that bound is what lets the compiler walk the file with a
+// post-indexed load.
 static unsigned probe_words (uintptr_t base)
 {
   const unsigned lines = ((read32 (base, 4) & 31) + 1) * 32;

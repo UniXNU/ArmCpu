@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <set>
 #include <vector>
 #include "../ArmCpuSleep.h"
 #include "../ArmCpuPsciIdle.h"
@@ -37,6 +38,7 @@ struct Line {
 static struct {
     uint32_t typer, ctlr;
     Line line[5120];
+    std::set<uint32_t> raised;        // the lines that signalled; no other can be pending
     uint64_t here;                    // affinity of the core that runs
     std::vector<uint32_t> forced;     // INTIDs the CPU interface returns before any from the distributor
     std::vector<uint32_t> ended;
@@ -49,6 +51,13 @@ static struct {
 
 static const uintptr_t kDist = 0x17000000;
 static const uint64_t kBoot = 0x000;
+
+// A device signals: an edge is latched, a level line stays asserted until the handler, or the board's should_wake, clears it.
+static void raise(uint32_t intid)
+{
+    (sim.line[intid].edge ? sim.line[intid].latched : sim.line[intid].asserted) = 1;
+    sim.raised.insert(intid);
+}
 
 static bool implemented(uint32_t intid)
 {
@@ -94,7 +103,7 @@ static uint64_t access(char what, uintptr_t base, unsigned offset, unsigned byte
         case Group:    old = uint64_t(l.group) << i;            if (what == 'w') l.group = bit;                    break;
         case Enable:   old = uint64_t(l.enabled) << i;          if (what == 'w' && bit) l.enabled = 1;             break;
         case Disable:  old = uint64_t(l.enabled) << i;          if (what == 'w' && bit) l.enabled = 0;             break;
-        case Pend:     old = uint64_t(l.pending()) << i;        if (what == 'w' && bit) l.latched = 1;             break;
+        case Pend:     old = uint64_t(l.pending()) << i;        if (what == 'w' && bit) {l.latched = 1; sim.raised.insert(first + i);} break;
         case Unpend:   old = uint64_t(l.pending()) << i;        if (what == 'w' && bit) l.latched = 0;             break;
         case Priority: old = uint64_t(l.priority) << 8 * i;     if (what == 'w') l.priority = value >> 8 * i;      break;
         case Config:   old = uint64_t(l.edge) << (2 * i + 1);   if (what == 'w') l.edge = value >> (2 * i + 1) & 1; break;
@@ -123,7 +132,7 @@ static uint32_t highest()
     if (!sim.forced.empty()) return sim.forced.front();
     if (sim.timer && sim.now >= sim.deadline) return 27;
     uint32_t best = 1023;
-    for (uint32_t i = 32; i < 5120; i = i == 1019 ? 4096 : i + 1) {
+    for (uint32_t i : sim.raised) {
         const Line &l = sim.line[i];
         if (!l.enabled || !l.group || l.active || !l.pending() || l.router != sim.here) continue;
         if (best == 1023 || l.priority < sim.line[best].priority) best = i;
@@ -159,7 +168,7 @@ static void simMsr(const char *reg, uint64_t value)
 
 static void simWait()
 {
-    CHECK(sim.interface && sim.wait != nullptr);
+    CHECK(sim.interface && sim.wait != nullptr && sim.round < 2 * ARMCPU_SLEEP_STORM_LIMIT);
     sim.wait(sim.round++);
 }
 
@@ -298,6 +307,7 @@ static void attachEach()
         memset(static_cast<void *>(gSpi), 0, sizeof gSpi);
         memset(static_cast<void *>(gSpiRoutes), 0, sizeof gSpiRoutes);
         gSpiUsed = 0;
+        sim.raised.clear();
         Device d = {i, 0, false};
         uint32_t readback = 0;
         uint64_t router = ~0ull;
@@ -321,7 +331,7 @@ static void attachEach()
         sim.log.clear();
         CHECK(armcpu_spi_mask(i, true) == kIOReturnSuccess);
         CHECK(sim.log == (std::vector<Access>{{'w', Disable, group, bit}}));
-        (edge ? sim.line[i].latched : sim.line[i].asserted) = 1;
+        raise(i);
         take();
         CHECK(d.calls == 0 && sim.ended.empty());
         sim.log.clear();
@@ -364,7 +374,7 @@ static void fillSlots()
         CHECK(armcpu_spi_attach(d[n].intid, false, handler, &d[n], nullptr, nullptr) ==
               (n < ARMCPU_SPI_SLOTS ? kIOReturnSuccess : kIOReturnNoResources));
     }
-    for (Device &x : d) sim.line[x.intid].asserted = 1;
+    for (Device &x : d) raise(x.intid);
     take();
     for (unsigned n = 0; n < ARMCPU_SPI_SLOTS; ++n) CHECK(d[n].calls == 1 && order[n] == d[n].intid && armcpu_spi_count(d[n].intid) == 1);
     CHECK(d[ARMCPU_SPI_SLOTS].calls == 0 && order.size() == ARMCPU_SPI_SLOTS);
@@ -385,7 +395,7 @@ static void share()
         CHECK(armcpu_spi_share(i, second, &calls[1]) == kIOReturnSuccess && gSpiUsed == ARMCPU_SPI_SLOTS);   // the same one again
         CHECK(armcpu_spi_share(i, second, &calls[0]) == kIOReturnNoResources);
         for (size_t a = accesses; a < sim.log.size(); ++a) CHECK(sim.log[a].what == 'r' && sim.log[a].file == Config);
-        sim.line[i].asserted = 1;
+        raise(i);
         take();
         CHECK(d.calls == 1 && calls[0] == 0);
         for (unsigned n = 1; n < ARMCPU_SPI_SLOTS; ++n) CHECK(calls[n] == 1);
@@ -403,7 +413,8 @@ static void unhandledAndStorm()
         fresh();
         Device stuck = {i, 0, true}, other = {i == device[0] ? device[1] : device[0], 0, false};
         CHECK(armcpu_spi_attach(other.intid, false, handler, &other, nullptr, nullptr) == kIOReturnSuccess);
-        sim.line[i] = {kBoot, 0xa0, 1, 0, 1, 0, 0, 1, 0};
+        sim.line[i] = {kBoot, 0xa0, 1, 0, 1, 0, 0, 0, 0};
+        raise(i);
         sim.log.clear();
         take();
         CHECK(sim.log == (std::vector<Access>{{'w', Disable, i / 32 * 32, 1u << i % 32}}));
@@ -414,7 +425,7 @@ static void unhandledAndStorm()
         take();
         CHECK(armcpu_spi_storm_count == 1 && armcpu_spi_storm_id == i && stuck.calls == 16383);
         CHECK(!sim.line[i].enabled && !sim.line[i].active && sim.line[other.intid].enabled && sim.ended.size() == 16384);
-        sim.line[other.intid].asserted = 1;
+        raise(other.intid);
         take();
         CHECK(other.calls == 1 && armcpu_spi_storm_count == 1);
     }
@@ -474,7 +485,7 @@ static void route()
     const auto parked = [&] {for (Device &x : d) CHECK(sim.line[x.intid].router == kBoot);};
     spread();
     for (size_t n = 0; n < d.size(); ++n) {
-        sim.line[d[n].intid].asserted = 1;
+        raise(d[n].intid);
         sim.here = kBoot;
         cpu.logicalId = 0;
         take();
@@ -558,12 +569,12 @@ static void sleepPair(uint32_t a, uint32_t b)
     prepareSleep(a, b);
     sim.wait = [](unsigned round) {
         onlySources();
-        if (round == 0) sim.line[bystander()].asserted = 1;
-        if (round == 1) sim.line[sources[0]].asserted = 1;
+        if (round == 0) raise(bystander());
+        if (round == 1) raise(sources[0]);
         if (round == 2) {
             CHECK(asked[0] == 1);
             answer[0] = 1;
-            sim.line[sources[0]].asserted = 1;
+            raise(sources[0]);
         }
         CHECK(round < 3);
     };
@@ -578,10 +589,10 @@ static void sleepPair(uint32_t a, uint32_t b)
     answer[0] = 2;
     answer[1] = 1;
     sim.wait = [](unsigned) {
-        sim.line[sources[0]].asserted = 1;
+        raise(sources[0]);
         if (armcpu_sleep_stats.masked == 0) return;
         onlySources(sources[0]);
-        sim.line[sources[1]].asserted = 1;
+        raise(sources[1]);
     };
     sleepBootWait();
     CHECK(asked[0] == ARMCPU_SLEEP_STORM_LIMIT && asked[1] == 1 && armcpu_sleep_stats.masked == 1);
@@ -591,7 +602,7 @@ static void sleepPair(uint32_t a, uint32_t b)
     // With that one alone nothing is left to wake the system.
     prepareSleep(a, a);
     answer[0] = 2;
-    sim.wait = [](unsigned) {sim.line[sources[0]].asserted = 1;};
+    sim.wait = [](unsigned) {raise(sources[0]);};
     sleepBootWait();
     awakeAgain(a, ArmcpuWakeStorm);
 
@@ -600,8 +611,8 @@ static void sleepPair(uint32_t a, uint32_t b)
         prepareSleep(a, b);
         answer[0] = 1;
         gSleepWakeAfterS = 1;
-        sim.wait = pending ? [](unsigned) {sim.now += gCounterHz; sim.line[sources[0]].asserted = 1;}
-                           : [](unsigned) {sim.now += gCounterHz; sim.line[bystander()].asserted = 1;};
+        sim.wait = pending ? [](unsigned) {sim.now += gCounterHz; raise(sources[0]);}
+                           : [](unsigned) {sim.now += gCounterHz; raise(bystander());};
         sleepBootWait();
         awakeAgain(pending ? a : 27, pending ? ArmcpuWakeSource : ArmcpuWakeTimer);
     }
@@ -615,8 +626,8 @@ static void sleepPair(uint32_t a, uint32_t b)
     try {sleepBootWait();} catch (PowerLoss) {lost = true;}
     CHECK(lost && gSleepDeepPending == 1);
     onlySources();
-    sim.line[bystander()].asserted = 1;
-    sim.line[a].asserted = 1;
+    raise(bystander());
+    raise(a);
     answer[0] = 1;
     cpu.sleepDeepFinish();
     CHECK(asked[0] == 1 && asked[1] == 0);
@@ -638,14 +649,16 @@ static void platformSleep()
 
 int main(void)
 {
-    // GICD_TYPER: bits 4:0 registers of 32 lines - 1.
-    for (uint32_t typer : {0x0000001fu, 0x037a040au, 0x07b3041eu}) {
+    // GICD_TYPER: bits 4:0 registers of 32 SPIs - 1, bit 8 extended SPIs, bits 31:27 registers of 32 extended SPIs - 1.
+    for (uint32_t typer : {0x0000001fu, 0x037a040au, 0xffb3041eu, 0xf800011fu, 0xa37a050au, 0x0000011eu}) {
         sim = {};
         sim.typer = typer;
         shared.clear();
         device.clear();
         for (uint32_t i = 0; i < 5120; ++i) if (implemented(i)) shared.push_back(i);
-        for (uint32_t i : {32u, 47u, 48u, 240u, 319u, 513u, 1003u}) if (implemented(i)) device.push_back(i);
+        for (uint32_t i : {32u, 47u, 240u, 319u, 513u, 1003u, 4096u, 4127u, 4128u, 4292u, 4368u, 4425u, 4766u, 5119u}) {
+            if (implemented(i)) device.push_back(i);
+        }
         initialise();
         attachEach();
         refuseOthers();
