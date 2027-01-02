@@ -2,14 +2,16 @@
 // Platform sleep (suspend to idle) for boards without Apple's sleep hardware, the logic ArmCpu.cpp applies while the system sleeps:
 // the boot core waits with interrupts masked for one of the board's wake sources, the other cores are off (PSCI CPU_OFF). While it
 // waits only the wake sources stay enabled at the distributor; a pending interrupt is a wake when the board says so (should_wake) or
-// when it is the wake-after timer. Interrupt numbers are GIC INTIDs (SPI n is INTID 32 + n). Host-tested by tests/armcpu_sleep_host.c.
+// when it is the wake-after timer. Interrupt numbers are GIC INTIDs (ArmCpuGic.h). Host-tested by tests/armcpu_sleep_host.c.
 #ifndef ARMCPU_SLEEP_H
 #define ARMCPU_SLEEP_H
 #include <stdint.h>
 #include <string.h>
+#include "ArmCpuGic.h"
 
-// GICD_ISENABLER<n> words: word 0 (SGIs and PPIs, banked per core) is left alone, words 1..31 cover INTIDs 32..1023.
-#define ARMCPU_SLEEP_SPI_WORDS 32u
+// Enable and pending bits by line (ArmCpuGic.h): word 0 (SGIs and PPIs, banked per core) is left alone, words 1..31 are the SPIs, the
+// words from 32 on the extended SPIs.
+#define ARMCPU_SLEEP_SPI_WORDS ARMCPU_GIC_WORDS
 #define ARMCPU_SLEEP_NO_TIMER 0xffffffffu
 
 #define ARMCPU_SLEEP_NEVER UINT64_MAX
@@ -51,10 +53,8 @@ static inline void armcpu_sleep_keep(const uint32_t saved[ARMCPU_SLEEP_SPI_WORDS
 {
     memset(keep, 0, ARMCPU_SLEEP_SPI_WORDS * sizeof *keep);
     for (uint32_t i = 0; i < count; ++i) {
-        const uint32_t intid = wake_spis[i];
-        if (intid < 32 || intid > 1019) continue;
-        const uint32_t bit = 1u << (intid % 32);
-        keep[intid / 32] |= saved[intid / 32] & bit;
+        const uint32_t line = armcpu_gic_line(wake_spis[i]);
+        if (line) keep[line / 32] |= saved[line / 32] & armcpu_gic_bit(wake_spis[i]);
     }
 }
 
@@ -103,7 +103,7 @@ static inline uint32_t armcpu_sleep_pending_source(const uint32_t pending[ARMCPU
 {
     for (uint32_t w = 1; w < ARMCPU_SLEEP_SPI_WORDS; ++w) {
         const uint32_t both = pending[w] & keep[w];
-        if (both) return w * 32 + (uint32_t)__builtin_ctz(both);
+        if (both) return armcpu_gic_intid(w * 32 + (uint32_t)__builtin_ctz(both));
     }
     return ARMCPU_SLEEP_SPURIOUS;
 }
